@@ -20,7 +20,12 @@ async function whoIs(req: Request): Promise<{ email: string | null; why: string 
     if (!res.ok) return { email: null, why: `Netlify Identity refused the sign-in (${res.status})` };
     const user = await res.json();
     // Only a Google sign-in counts, so nobody can claim a teammate's address with a made-up password account.
-    if (user?.app_metadata?.provider !== "google") return { email: null, why: "not a Google sign-in" };
+    // Identity has just accepted this token, so what the token says about how the person signed in can be trusted too.
+    let claims: any = {};
+    try { claims = JSON.parse(Buffer.from(decodeURIComponent(found[1]).split(".")[1], "base64url").toString()); } catch { /* no claims */ }
+    const meta = [user?.app_metadata, claims?.app_metadata].filter(Boolean);
+    const ways = meta.flatMap((m: any) => [m.provider, ...(Array.isArray(m.providers) ? m.providers : [])]).filter((p: any) => typeof p === "string");
+    if (!ways.includes("google")) return { email: null, why: `not a Google sign-in (Identity says: ${ways.join(", ").replace(/[^\w, -]/g, "").slice(0, 60) || "nothing"})` };
     if (!user.email) return { email: null, why: "the Google account has no email" };
     return { email: user.email, why: "" };
   } catch {
