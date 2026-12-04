@@ -3,10 +3,13 @@
 import { getUser, handleAuthCallback, logout, oauthLogin, refreshSession } from "@netlify/identity";
 
 window.auth = {
-  // Finishes a sign-in that has just come back from Google, then says who is signed in (or null).
+  // Finishes a sign-in that has just come back from Google. Returns what went wrong, if anything, in plain words.
   async ready() {
-    try { await handleAuthCallback(); } catch (e) { console.warn(e); }
-    try { return await getUser(); } catch { return null; }
+    const back = new URLSearchParams(location.hash.slice(1));
+    const refused = back.get("error_description") || back.get("error");
+    try { await handleAuthCallback(); } catch (e) { return `the sign-in could not be finished (${e?.message ?? e})`; }
+    if (refused) return refused;
+    try { return (await getUser()) ? "" : "this browser has no sign-in"; } catch (e) { return String(e?.message ?? e); }
   },
   login: () => oauthLogin("google"),
   logout: () => logout().catch(() => {}),

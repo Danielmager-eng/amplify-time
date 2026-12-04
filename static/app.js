@@ -726,7 +726,8 @@ async function signIn(why = {}) {
       el('div', { className: 'bar' }, el('strong', {}, stranger ? why.error : 'Sign in with your work Google account to use Amplify Time.')),
       el('div', { className: 'bar' }, stranger
         ? button('Sign out and use another account', async () => { await window.auth.logout(); return signIn(); })
-        : button('Sign in with Google', () => window.auth.login(), 'primary'))));
+        : button('Sign in with Google', () => window.auth.login(), 'primary')),
+      why.detail ? el('div', { className: 'bar' }, `Sign-in did not finish: ${why.detail}.`) : null));
     return;
   }
   const users = await (await fetch('/api/test-users')).json();
@@ -746,9 +747,15 @@ setInterval(() => {
 }, 1000);
 
 guard(async () => {
-  if (hosted()) await window.auth.ready(); // finishes a sign-in that has just come back from Google
+  const came = location.hash.length > 1; // just back from Google
+  const trouble = hosted() ? await window.auth.ready() : ''; // finishes a sign-in that has just come back from Google
   const res = await fetch('/api/bootstrap');
-  if (!res.ok) return signIn(await res.json().catch(() => ({})));
+  if (!res.ok) {
+    const why = await res.json().catch(() => ({}));
+    // Says why a sign-in did not stick, instead of silently showing the button again.
+    if (res.status === 401 && (came || !trouble)) why.detail = trouble || res.headers.get('X-Sign-In') || '';
+    return signIn(why);
+  }
   data = await res.json();
   restoreView();
   await render();
