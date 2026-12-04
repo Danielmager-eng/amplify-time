@@ -541,6 +541,19 @@ function readWhen(day: string, clock: string, dayFirst: boolean): number {
 
 /** Bring in a Clockify Detailed CSV. Nothing is kept unless body.commit is true.
  *  Clock times in the file are read in the importing person's timezone (body.zone, sent by the browser). */
+// Writes many rows in a few statements (500 rows each). Returns the new ids, in the order the rows were given,
+// when the ending asks for them.
+async function bulk(db: Db, head: string, rows: any[][], ending = ""): Promise<number[]> {
+  const ids: number[] = [];
+  for (let at = 0; at < rows.length; at += 500) {
+    const part = rows.slice(at, at + 500);
+    const marks = part.map((r) => `(${r.map(() => "?").join(",")})`).join(",");
+    const out = await db.rows(`${head} values ${marks} ${ending}`, ...part.flat());
+    for (const r of out) ids.push(r.id);
+  }
+  return ids;
+}
+
 async function importCsv(db: Db, user: any, body: any) {
   needAdmin(user);
   const zone = String(body.zone || "UTC");
@@ -595,6 +608,8 @@ async function importCsv(db: Db, user: any, body: any) {
   };
 
   let added = 0, duplicates = 0, secondsAdded = 0;
+  const entries: any[][] = [], entryTags: number[][] = [];
+  const options = new Map<string, any[]>(), members = new Map<string, any[]>();
   const skipped: Record<string, number> = {}, newProjects: string[] = [], weeks = new Map<string, boolean>();
   for (const line of table) {
     let owner: number, start: number, end: number, tz: number, day: string;
@@ -637,26 +652,29 @@ async function importCsv(db: Db, user: any, body: any) {
         task = tasks.get(`${project}|${taskName}`);
       }
     }
-    const entry = await db.insert(
-      `insert into entries(user_id,description,project_id,task_id,billable,start,"end",tz,day,requester,area)
-       values(?,?,?,?,?,?,?,?,?,?,?)`,
-      owner, description, project, task, flag(column(line, "billable").toLowerCase() !== "no"), start, end, tz, day, requester, area);
-    for (const [field, value] of [["requester", requester], ["area", area]]) {
-      if (value) await db.run("insert into field_options values(?,?) on conflict do nothing", field, value);
-    }
+    // Rows are gathered here and written together after the loop: one trip to the database per row is too slow when hosted.
+    const tagIds: number[] = [];
     for (const tag of new Set(column(line, "tags").split(",").map((t) => t.trim()).filter(Boolean))) {
-      await db.run("insert into entry_tags values(?,?) on conflict do nothing",
-        entry, await findOrAdd(tags, tag, "insert into tags(name) values(?)"));
+      tagIds.push(await findOrAdd(tags, tag, "insert into tags(name) values(?)"));
     }
+    entries.push([owner, description, project, task, flag(column(line, "billable").toLowerCase() !== "no"), start, end, tz, day, requester, area]);
+    entryTags.push(tagIds);
+    if (requester) options.set(`requester|${requester}`, ["requester", requester]);
+    if (area) options.set(`area|${area}`, ["area", area]);
     for (const group of column(line, "group").split(",").map((g) => g.trim()).filter(Boolean)) {
-      await db.run("insert into group_members values(?,?) on conflict do nothing",
-        await findOrAdd(groups, group, "insert into groups_(name) values(?)"), owner);
+      const id = await findOrAdd(groups, group, "insert into groups_(name) values(?)");
+      members.set(`${id}|${owner}`, [id, owner]);
     }
     const key = `${owner}|${weekOf(day)}`;
     weeks.set(key, (weeks.get(key) ?? true) && column(line, "approval status").toLowerCase() === "approved");
     added++;
     secondsAdded += end - start;
   }
+  const ids = await bulk(db, `insert into entries(user_id,description,project_id,task_id,billable,start,"end",tz,day,requester,area)`,
+    entries, "returning id");
+  await bulk(db, "insert into entry_tags", entryTags.flatMap((tagIds, i) => tagIds.map((tag) => [ids[i], tag])), "on conflict do nothing");
+  await bulk(db, "insert into field_options", [...options.values()], "on conflict do nothing");
+  await bulk(db, "insert into group_members", [...members.values()], "on conflict do nothing");
   let approved = 0;
   for (const [key, allApproved] of weeks) {
     // a week is only marked approved when every entry in it came from this file and was approved in Clockify
