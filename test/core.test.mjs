@@ -1,0 +1,284 @@
+// Permission and rule checks for the Netlify build: the same checks as test_server.py. Run: npm test
+import assert from "node:assert/strict";
+import { after, before, beforeEach, test } from "node:test";
+import { NetlifyDB } from "@netlify/database-dev";
+import { unzipSync, strFromU8 } from "fflate";
+import pg from "pg";
+import { handleRequest, localDay, weekOf } from "../src/core.mts";
+
+const [CALEB, DANIEL, AVI, RUTH, JAMES] = ["Caleb Phillips", "Daniel", "Avi", "Ruth Bord", "James Traynelis"];
+const database = new NetlifyDB({ logger: () => {} });
+let pool, ids, emails, project, tag;
+
+before(async () => {
+  pool = new pg.Pool({ connectionString: await database.start(), max: 2 });
+});
+after(async () => {
+  await pool.end();
+  await database.stop();
+});
+beforeEach(async () => {
+  await database.reset();
+  await database.applyMigrations("netlify/database/migrations");
+  const people = (await pool.query("select id,name,email from users")).rows;
+  ids = Object.fromEntries(people.map((u) => [u.name, u.id]));
+  emails = Object.fromEntries(people.map((u) => [u.name, u.email]));
+  const boot = (await call(RUTH, "GET", "bootstrap"))[1];
+  project = boot.projects[0].id;
+  tag = boot.tags[0].id;
+});
+
+/** One request as that person (null = nobody signed in). Returns [status, body, response]. */
+async function call(name, method, path, body, headers = { "x-app": "1" }) {
+  const req = new Request(`http://app.test/api/${path}`, { method, headers,
+    body: method === "GET" || body === undefined ? undefined : JSON.stringify(body) });
+  const res = await handleRequest(pool, req, name ? emails[name] ?? name : null);
+  const kind = res.headers.get("content-type") || "";
+  const out = kind.includes("json") ? await res.json() : kind.includes("csv") ? await res.text() : new Uint8Array(await res.arrayBuffer());
+  return [res.status, out, res];
+}
+function entry(daysAgo = 0, change = {}) {
+  const start = Math.floor(Date.now() / 1000) - daysAgo * 86400 - 3600;
+  return { description: "work", project_id: project, tag_ids: [tag], start, end: start + 60 * 20, tz: 0, ...change };
+}
+const status = async (...args) => (await call(...args))[0];
+
+test("members never receive rates", async () => {
+  assert.equal(await status(CALEB, "PUT", `rates/${ids[RUTH]}`, { billable: 150, cost: 60 }), 200);
+  await call(RUTH, "POST", "entries", entry());
+  for (const name of [RUTH, AVI]) { // a member, and an admin without rate access
+    const boot = (await call(name, "GET", "bootstrap"))[1];
+    assert.ok(!("rates" in boot));
+    const found = (await call(name, "GET", "entries"))[1];
+    assert.ok(found.length);
+    assert.ok(!("amount" in found[0]) && !("cost" in found[0]) && !("billable_rate" in found[0]));
+    assert.ok(!(await call(name, "GET", "export.csv"))[1].includes("Cost"));
+    assert.equal(await status(name, "PUT", `rates/${ids[RUTH]}`, { billable: 1 }), 403);
+  }
+  const found = (await call(DANIEL, "GET", "entries?round=1"))[1];
+  assert.deepEqual([found[0].amount, found[0].cost], [75, 30]); // 20 min rounds up to 30
+});
+
+test("members only see and change their own time", async () => {
+  const ident = (await call(RUTH, "POST", "entries", entry()))[1].id;
+  assert.deepEqual((await call(JAMES, "GET", `entries?user=${ids[RUTH]}`))[1], []);
+  assert.equal(await status(JAMES, "PUT", `entries/${ident}`, entry()), 404);
+  assert.equal(await status(JAMES, "DELETE", `entries/${ident}`), 404);
+  assert.equal((await call(AVI, "GET", "entries"))[1].length, 1);
+});
+
+test("required fields, timer and lock", async () => {
+  for (const missing of [{ description: " " }, { project_id: null }, { tag_ids: [] }]) {
+    assert.equal(await status(RUTH, "POST", "entries", entry(0, missing)), 400);
+  }
+  assert.equal(await status(RUTH, "POST", "entries", entry(14)), 409);
+  assert.equal(await status(AVI, "POST", "entries", entry(14)), 200);
+  const running = entry(0, { end: null, description: "", project_id: null, tag_ids: [] });
+  const ident = (await call(RUTH, "POST", "entries", running))[1].id;
+  assert.equal(await status(RUTH, "POST", "entries", running), 409);
+  assert.equal(await status(RUTH, "PUT", `entries/${ident}`, { ...running, end: running.start + 60 }), 400);
+  assert.equal(await status(RUTH, "PUT", `entries/${ident}`, entry()), 200);
+});
+
+test("approval locks the week", async () => {
+  const body = entry();
+  const ident = (await call(RUTH, "POST", "entries", body))[1].id;
+  const week = weekOf(localDay(body.start, 0));
+  assert.equal(await status(RUTH, "POST", "weeks", { week, action: "submit" }), 200);
+  assert.equal(await status(RUTH, "DELETE", `entries/${ident}`), 409);
+  const approve = { week, action: "approve", user_id: ids[RUTH] };
+  assert.equal(await status(RUTH, "POST", "weeks", approve), 403);
+  assert.equal(await status(AVI, "POST", "weeks", approve), 200);
+  assert.equal(await status(RUTH, "POST", "weeks", { week, action: "withdraw" }), 409);
+  assert.equal(await status(AVI, "PUT", `entries/${ident}`, body), 409);
+});
+
+test("private projects", async () => {
+  const hidden = (await call(AVI, "GET", "bootstrap"))[1].projects.find((p) => p.private);
+  assert.ok(!(await call(RUTH, "GET", "bootstrap"))[1].projects.some((p) => p.id === hidden.id));
+  assert.equal(await status(RUTH, "POST", "entries", entry(0, { project_id: hidden.id })), 403);
+});
+
+test("role limits", async () => {
+  for (const path of ["users", "projects", "clients", "tags"]) {
+    assert.equal(await status(RUTH, "POST", path, { name: "x", email: "x@y.z", client_id: 1 }), 403);
+  }
+  const me = `users/${ids[AVI]}`;
+  assert.equal(await status(AVI, "PUT", me, { can_rates: true }), 403);
+  assert.equal(await status(AVI, "PUT", `users/${ids[RUTH]}`, { role: "admin" }), 403);
+  assert.equal(await status(AVI, "PUT", `users/${ids[DANIEL]}`, { active: false }), 403);
+  assert.equal(await status(AVI, "POST", "users", { name: "n", email: "n@x.io", role: "admin" }), 403);
+  assert.equal(await status(DANIEL, "PUT", `users/${ids[CALEB]}`, { active: false }), 403);
+  assert.equal(await status(CALEB, "PUT", me, { can_rates: true }), 200);
+  assert.ok("rates" in (await call(AVI, "GET", "bootstrap"))[1]);
+});
+
+test("only signed-in, active team members get in", async () => {
+  assert.equal(await status(null, "GET", "bootstrap"), 401); // nobody signed in
+  const [code, body] = await call("stranger@gmail.com", "GET", "bootstrap"); // a Google account that is not on the team
+  assert.deepEqual([code, body.code], [403, "not_member"]);
+  assert.equal(await status("RUTH@AmplifyOps.io", "GET", "bootstrap"), 200); // capitals in the address do not matter
+  assert.equal(await status(AVI, "PUT", `users/${ids[RUTH]}`, { active: false }), 200);
+  assert.equal(await status(RUTH, "GET", "bootstrap"), 403); // deactivated: out on the very next request
+});
+
+test("requests from other websites are refused", async () => {
+  assert.equal(await status(RUTH, "POST", "entries", entry(), {}), 403); // no app header
+  assert.equal((await call(AVI, "GET", "entries"))[1].length, 0);
+  assert.equal(await status(RUTH, "POST", "entries", { big: "x".repeat(200_000) }), 413);
+});
+
+test("team manager sees and approves only their people", async () => {
+  const body = entry();
+  await call(RUTH, "POST", "entries", body);
+  const week = weekOf(localDay(body.start, 0));
+  await call(RUTH, "POST", "weeks", { week, action: "submit" });
+  const approve = { week, action: "approve", user_id: ids[RUTH] };
+  assert.equal(await status(JAMES, "POST", "weeks", approve), 403);
+  assert.equal(await status(JAMES, "PUT", `team/${ids[JAMES]}`, { user_ids: [ids[RUTH]] }), 403);
+  assert.equal(await status(AVI, "PUT", `team/${ids[JAMES]}`, { user_ids: [ids[RUTH]] }), 200);
+  const found = (await call(JAMES, "GET", "entries"))[1];
+  assert.equal(found.length, 1);
+  assert.ok(!("amount" in found[0]));
+  assert.equal(found[0].email, "");
+  assert.equal(await status(JAMES, "PUT", `entries/${found[0].id}`, body), 404);
+  assert.ok(!("email" in (await call(JAMES, "GET", "bootstrap"))[1].users.at(-1)));
+  assert.equal(await status(JAMES, "POST", "weeks", approve), 200);
+});
+
+test("project manager limits", async () => {
+  await call(RUTH, "POST", "entries", entry());
+  const mine = (await call(AVI, "GET", "bootstrap"))[1].projects.find((p) => p.id === project);
+  assert.equal(await status(JAMES, "PUT", `projects/${project}`, mine), 403);
+  assert.equal(await status(AVI, "PUT", `projects/${project}`, { ...mine, manager_ids: [ids[JAMES]] }), 200);
+  assert.equal((await call(JAMES, "GET", "entries"))[1].length, 1);
+  const change = { ...mine, name: "Renamed", client_id: 999, manager_ids: [] };
+  assert.equal(await status(JAMES, "PUT", `projects/${project}`, change), 200);
+  const boot = (await call(JAMES, "GET", "bootstrap"))[1];
+  assert.deepEqual(boot.managed, [project]);
+  assert.equal(boot.projects.find((p) => p.id === project).client_id, mine.client_id);
+  assert.equal(await status(JAMES, "POST", "projects", change), 403);
+});
+
+test("import previews, then saves once", async () => {
+  const text = "Project,Client,Description,User,Email,Tags,Billable,Start Date,Start Time,End Date,End Time,"
+    + "ONE | Requester\n"
+    + 'ONE: 347 (Retainer),ONE,Old call,Ruth,ruth@amplifyops.io,"Sales, New tag",No,'
+    + "11/18/2026,09:00:00 AM,11/18/2026,10:30:00 AM,Lori\n"
+    + "ONE: 347 (Retainer),ONE,x,Nobody,nobody@x.io,Sales,Yes,11/18/2026,09:00,11/18/2026,10:00,\n";
+  assert.equal(await status(RUTH, "POST", "import", { csv: text }), 403);
+  const preview = (await call(AVI, "POST", "import", { csv: text }))[1];
+  assert.deepEqual([preview.added, preview.seconds, Object.values(preview.skipped)], [1, 5400, [1]]);
+  assert.deepEqual((await call(AVI, "GET", "entries"))[1], []);
+  assert.equal((await call(AVI, "GET", "bootstrap"))[1].tags.some((t) => t.name === "New tag"), false);
+  assert.equal((await call(AVI, "POST", "import", { csv: text, commit: true }))[1].added, 1);
+  const again = (await call(AVI, "POST", "import", { csv: text, commit: true }))[1];
+  assert.deepEqual([again.added, again.duplicates], [0, 1]);
+  const saved = (await call(AVI, "GET", "entries"))[1][0];
+  assert.deepEqual([saved.billable, saved.requester, saved.tags], [0, "Lori", ["New tag", "Sales"]]);
+});
+
+test("import reads clock times in the importer's timezone, across a clock change", async () => {
+  const text = "Project,Description,Email,Start Date,Start Time,End Date,End Time\n"
+    + "P,summer,ruth@amplifyops.io,07/15/2026,09:00:00 AM,07/15/2026,10:00:00 AM\n"
+    + "P,winter,ruth@amplifyops.io,11/18/2026,11:30:00 PM,11/19/2026,12:30:00 AM\n";
+  await call(AVI, "POST", "import", { csv: text, commit: true, zone: "America/New_York" });
+  const [winter, summer] = (await call(AVI, "GET", "entries"))[1];
+  assert.deepEqual([summer.start, summer.tz, summer.day], [Date.UTC(2026, 6, 15, 13) / 1000, -240, "2026-07-15"]);
+  assert.deepEqual([winter.start, winter.tz, winter.day], [Date.UTC(2026, 10, 19, 4, 30) / 1000, -300, "2026-11-18"]);
+  assert.equal(await status(AVI, "POST", "import", { csv: text, zone: "Mars/Olympus" }), 400);
+});
+
+test("import keeps unlisted projects, identical rows and approval", async () => {
+  const row = "Old: 1,Gone Co,same,ruth@amplifyops.io,,11/18/2026,09:00:00 AM,11/18/2026,10:00:00 AM,Approved\n";
+  const blank = ",,none,ruth@amplifyops.io,,11/19/2026,09:00:00 AM,11/19/2026,10:00:00 AM,Approved\n";
+  const text = "Project,Client,Description,Email,Tags,Start Date,Start Time,End Date,End Time,Approval status\n" + row + row + blank;
+  const out = (await call(AVI, "POST", "import", { csv: text, commit: true }))[1];
+  assert.deepEqual([out.added, out.new_projects, out.approved_weeks], [3, ["Old: 1"], 1]);
+  assert.equal((await call(AVI, "POST", "import", { csv: text, commit: true }))[1].duplicates, 3);
+});
+
+test("export matches the Clockify layout and imports back", async () => {
+  await call(RUTH, "POST", "entries", entry(0, { description: "50%_done", billable: false }));
+  await call(RUTH, "POST", "entries", entry(0, { description: "other" }));
+  const text = (await call(AVI, "GET", "export.csv"))[1].replace(/^﻿/, "");
+  assert.ok(text.split("\r\n")[0].startsWith("Project,Client,Description,Task,User,Group,Email,Tags,Billable,Start Date,"
+    + "Start Time,End Date,End Time,Duration (h),Duration (decimal),ONE | Requester"));
+  assert.ok(text.includes("00:20:00,0.33"));
+  assert.ok((await call(DANIEL, "GET", "export.csv"))[1].includes("Billable Rate (USD)"));
+  assert.equal((await call(AVI, "GET", "entries?billable=no"))[1].length, 1);
+  assert.equal((await call(AVI, "GET", "entries?q=50%25_"))[1].length, 1);
+  assert.equal((await call(AVI, "GET", "entries?q=%25"))[1].length, 1);
+  const again = (await call(AVI, "POST", "import", { csv: text }))[1];
+  assert.deepEqual([again.added, again.duplicates, again.skipped], [0, 2, {}]);
+});
+
+test("CSV formulas are neutralised", async () => {
+  await call(RUTH, "POST", "entries", entry(0, { description: "=1+1" }));
+  assert.ok((await call(RUTH, "GET", "export.csv"))[1].includes("'=1+1"));
+});
+
+test("Excel export", async () => {
+  await call(CALEB, "PUT", `rates/${ids[RUTH]}`, { billable: 150, cost: 60 });
+  await call(RUTH, "POST", "entries", entry(0, { description: "=1+1 <b> & \x01" }));
+  const [code, bytes, res] = await call(AVI, "POST", "export.xlsx", { summary: [["User", "Hours"], ["Ruth", 0.33]], allocation: null });
+  assert.equal(code, 200);
+  assert.ok(res.headers.get("content-disposition").endsWith('.xlsx"'));
+  const book = Object.fromEntries(Object.entries(unzipSync(bytes)).map(([k, v]) => [k, strFromU8(v)]));
+  assert.deepEqual([...book["xl/workbook.xml"].matchAll(/<sheet name="([^"]+)"/g)].map((m) => m[1]), ["Summary", "Detailed"]);
+  assert.ok(book["xl/worksheets/sheet1.xml"].includes('<c r="B2" s="2"><v>0.33</v></c>')); // a number, not text
+  const detailed = book["xl/worksheets/sheet2.xml"];
+  // typed text stays text, so it cannot be a formula
+  assert.ok(detailed.includes('<c r="C2" t="inlineStr"><is><t xml:space="preserve">=1+1 &lt;b&gt; &amp; </t></is></c>'));
+  assert.ok(!detailed.includes("Cost Rate (USD)")); // an admin without rate access
+  const rich = strFromU8(unzipSync((await call(DANIEL, "POST", "export.xlsx", {}))[1])["xl/worksheets/sheet1.xml"]);
+  assert.ok(rich.includes("Cost Rate (USD)"));
+  assert.equal(await status(RUTH, "POST", "export.xlsx", { summary: [[{ a: 1 }]] }), 400);
+});
+
+test("audit log", async () => {
+  const ident = (await call(RUTH, "POST", "entries", entry()))[1].id;
+  const timer = (await call(JAMES, "POST", "entries", entry(0, { end: null })))[1].id;
+  await call(JAMES, "PUT", `entries/${timer}`, entry()); // stopping a timer is not an edit
+  await call(RUTH, "PUT", `entries/${ident}`, entry()); // saved again with nothing changed
+  assert.deepEqual((await call(AVI, "GET", "audit"))[1], []);
+  const change = entry(0, { description: "longer" });
+  change.end += 600;
+  await call(AVI, "PUT", `entries/${ident}`, change);
+  await call(CALEB, "PUT", `rates/${ids[RUTH]}`, { billable: 987, cost: 654 });
+  await call(CALEB, "PUT", `users/${ids[JAMES]}`, { active: false });
+  await call(AVI, "DELETE", `entries/${ident}`);
+  const found = (await call(AVI, "GET", "audit"))[1];
+  assert.deepEqual(found.map((a) => [a.who, a.about, a.what.split(":")[0]]), [
+    [AVI, RUTH, "Deleted entry"], [CALEB, JAMES, "Changed person"], [CALEB, RUTH, "Changed rates"], [AVI, RUTH, "Edited entry"]]);
+  assert.ok(found[3].what.includes('00:20:00 · "work"  →  '));
+  assert.ok(found[3].what.includes('00:30:00 · "longer"'));
+  assert.ok(!/987|654/.test(JSON.stringify(found))); // no rates in the log
+  assert.equal(await status(RUTH, "GET", "audit"), 403);
+});
+
+test("saved reports", async () => {
+  const view = { project: "3", group1: "client", range: "This month" };
+  assert.equal(await status(RUTH, "POST", "reports", { name: "Mine", settings: view, shared: true }), 200);
+  let mine = (await call(RUTH, "GET", "bootstrap"))[1].reports;
+  assert.deepEqual(mine.map((r) => [r.name, r.settings, r.shared, r.mine]), [["Mine", view, 0, true]]);
+  assert.deepEqual((await call(JAMES, "GET", "bootstrap"))[1].reports, []); // a member cannot share
+  await call(RUTH, "POST", "reports", { name: "Mine", settings: { tag: "1" } }); // same name replaces
+  mine = (await call(RUTH, "GET", "bootstrap"))[1].reports;
+  assert.deepEqual(mine.map((r) => r.settings), [{ tag: "1" }]);
+  const team = (await call(AVI, "POST", "reports", { name: "Team", settings: view, shared: true }))[1].id;
+  const seen = (await call(JAMES, "GET", "bootstrap"))[1].reports;
+  assert.deepEqual(seen.map((r) => [r.name, r.mine]), [["Team", false]]);
+  assert.equal(await status(JAMES, "DELETE", `reports/${team}`), 404);
+  assert.equal(await status(AVI, "DELETE", `reports/${mine[0].id}`), 404); // private to Ruth
+  assert.equal(await status(DANIEL, "DELETE", `reports/${team}`), 200); // any admin may remove a shared one
+  assert.equal(await status(RUTH, "POST", "reports", { name: "Big", settings: { q: "x".repeat(3000) } }), 400);
+});
+
+test("bad input is refused, not saved", async () => {
+  assert.equal(await status(RUTH, "POST", "entries", { ...entry(), start: "soon" }), 400);
+  assert.equal(await status(AVI, "GET", "entries?user=abc"), 400);
+  assert.equal(await status(AVI, "POST", "clients", { name: "ONE" }), 409); // already exists
+  assert.equal(await status(AVI, "POST", "weeks", { week: "not-a-day", action: "submit" }), 400);
+  assert.equal(await status(AVI, "GET", "nothing"), 404);
+});

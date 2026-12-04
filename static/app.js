@@ -45,11 +45,15 @@ function say(text) {
   clearTimeout(say.timer);
   say.timer = setTimeout(() => m.style.display = 'none', 6000);
 }
+// window.auth exists only on the hosted site, where sign-in is Google. The local test builds use a picker instead.
+const hosted = () => !!window.auth;
 async function api(method, path, body) {
-  const res = await fetch('/api/' + path, { method, headers: { 'X-App': '1', 'Content-Type': 'application/json' },
+  const send = () => fetch('/api/' + path, { method, headers: { 'X-App': '1', 'Content-Type': 'application/json' },
     body: body ? JSON.stringify(body) : undefined });
+  let res = await send();
+  if (res.status === 401 && hosted() && await window.auth.refresh()) res = await send(); // the hourly sign-in token ran out
   const out = await res.json();
-  if (res.status === 401) { await signIn(); }
+  if (res.status === 401 || out.code === 'not_member') { await signIn(out); }
   if (!res.ok) throw new Error(out.error);
   return out;
 }
@@ -646,7 +650,8 @@ async function lists() {
 const upload = { csv: '', day_first: false, result: null };
 async function importer() {
   const run = commit => async () => {
-    upload.result = await api('POST', 'import', { csv: upload.csv, day_first: upload.day_first, commit });
+    upload.result = await api('POST', 'import', { csv: upload.csv, day_first: upload.day_first, commit,
+      zone: Intl.DateTimeFormat().resolvedOptions().timeZone }); // clock times in the file are read in this timezone
     if (commit) upload.csv = '';
     await refresh();
   };
@@ -691,8 +696,8 @@ async function render() {
   const turn = ++drawing;
   $('nav').replaceChildren(...Object.entries(screens).filter(([, s]) => !s[2] || s[2]()).map(([key, s]) =>
     button(s[0], () => { view = key; editing = null; projectForm = null; return render(); }, key === view ? 'on' : '')));
-  $('who').replaceChildren(`${data.me.name} (${data.me.role}) `, button('Switch user', async () => {
-    await api('POST', 'logout', {});
+  $('who').replaceChildren(`${data.me.name} (${data.me.role}) `, button(hosted() ? 'Sign out' : 'Switch user', async () => {
+    if (hosted()) await window.auth.logout(); else await api('POST', 'logout', {});
     await signIn();
   }, 'link'));
   const content = await screens[view][1]();
@@ -709,12 +714,21 @@ function restoreView() {
   } catch { /* nothing saved */ }
 }
 
-async function signIn() {
+async function signIn(why = {}) {
   drawing++;
   data = null; view = 'tracker'; draft = blank(); editing = null; projectForm = null; reportTab = 'summary';
   Object.assign(filters, { user: '', group: '', client: '', project: '', tag: '', billable: '', q: '' });
   managerId = ''; savedId = ''; auditWho = ''; Object.assign(saveForm, { name: '', shared: false }); Object.assign(upload, { csv: '', result: null });
   $('nav').replaceChildren(); $('who').replaceChildren();
+  if (hosted()) {
+    const stranger = why.code === 'not_member'; // signed in with Google, but not on the Team screen
+    $('main').replaceChildren(card(
+      el('div', { className: 'bar' }, el('strong', {}, stranger ? why.error : 'Sign in with your work Google account to use Amplify Time.')),
+      el('div', { className: 'bar' }, stranger
+        ? button('Sign out and use another account', async () => { await window.auth.logout(); return signIn(); })
+        : button('Sign in with Google', () => window.auth.login(), 'primary'))));
+    return;
+  }
   const users = await (await fetch('/api/test-users')).json();
   $('main').replaceChildren(card(el('div', { className: 'bar' }, el('strong', {}, 'Test sign-in (Google sign-in is not connected yet). Pick a person:')),
     el('div', { className: 'bar' }, users.map(u => button(`${u.name} (${u.role})`, async () => {
@@ -728,12 +742,13 @@ async function signIn() {
 setInterval(() => {
   const clock = $('clock');
   if (clock) clock.textContent = duration(Math.max(0, Date.now() / 1000 - clock.dataset.start));
-  document.title = clock ? `${clock.textContent} · Amplify Time` : 'Amplify Time (test)'; // running time shows on the browser tab
+  document.title = clock ? `${clock.textContent} · Amplify Time` : hosted() ? 'Amplify Time' : 'Amplify Time (test)'; // running time shows on the browser tab
 }, 1000);
 
 guard(async () => {
+  if (hosted()) await window.auth.ready(); // finishes a sign-in that has just come back from Google
   const res = await fetch('/api/bootstrap');
-  if (!res.ok) return signIn();
+  if (!res.ok) return signIn(await res.json().catch(() => ({})));
   data = await res.json();
   restoreView();
   await render();

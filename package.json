@@ -1,0 +1,21 @@
+{
+  "name": "amplify-time",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node build.mjs",
+    "dev": "node dev.mjs",
+    "test": "node --test --test-concurrency=1 test/"
+  },
+  "dependencies": {
+    "@netlify/database": "^2.0.4",
+    "@netlify/functions": "^6.1.2",
+    "@netlify/identity": "^2.0.1",
+    "fflate": "^0.8.3",
+    "pg": "^8.23.1"
+  },
+  "devDependencies": {
+    "@netlify/database-dev": "^1.0.2",
+    "esbuild": "^0.28.2"
+  }
+}

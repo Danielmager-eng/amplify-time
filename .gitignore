@@ -6,3 +6,7 @@ __pycache__/
 *.csv
 *.xlsx
 .claude/
+node_modules/
+dist/
+.netlify/
+.devdata/
