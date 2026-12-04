@@ -1,0 +1,8 @@
+# Real hours and pay rates live in the database: never upload it.
+*.db
+*.db.*
+*.db-journal
+__pycache__/
+*.csv
+*.xlsx
+.claude/

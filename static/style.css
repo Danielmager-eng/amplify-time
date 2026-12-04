@@ -1,0 +1,67 @@
+*{box-sizing:border-box}
+body{margin:0;font:14px/1.4 system-ui,sans-serif;background:#f2f6f8;color:#222}
+header{display:flex;flex-wrap:wrap;gap:12px;align-items:center;padding:10px 16px;background:#fff;border-bottom:1px solid #dde4e8}
+nav{display:flex;flex-wrap:wrap;gap:4px;flex:1}
+.badge{background:#fff3cd;padding:2px 8px;border-radius:10px;font-size:12px}
+main{padding:16px;max-width:1200px;margin:auto}
+button,input,select{font:inherit;padding:6px 10px;border:1px solid #c6d2d9;border-radius:3px;background:#fff;color:inherit;max-width:100%}
+button{cursor:pointer}
+button.primary,button.on{background:#03a9f4;border-color:#03a9f4;color:#fff}
+button.link{border:0;background:none;color:#0277bd;padding:4px 6px}
+.card{background:#fff;border:1px solid #dde4e8;margin-bottom:14px}
+.bar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding:10px}
+.head{background:#e4eaee;justify-content:space-between}
+.row{display:flex;flex-wrap:wrap;gap:10px;align-items:center;padding:8px 10px;border-top:1px solid #eef1f3}
+.grow{flex:1;min-width:180px}
+.muted{color:#777}
+.dot{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:6px}
+.chip{background:#e1f5fe;padding:2px 8px;border-radius:3px;font-size:12px}
+.time{font-variant-numeric:tabular-nums;font-weight:600}
+.scroll{overflow-x:auto}
+table{width:100%;border-collapse:collapse}
+td,th{text-align:left;padding:8px 10px;border-top:1px solid #eef1f3;vertical-align:middle}
+.chart{display:flex;align-items:flex-end;gap:3px;height:200px;padding:10px;overflow-x:auto}
+.col{flex:1;min-width:14px;display:flex;flex-direction:column-reverse;height:100%}
+.donut{width:180px;height:180px;border-radius:50%;margin:16px auto;-webkit-mask:radial-gradient(circle,transparent 50px,#000 51px);mask:radial-gradient(circle,transparent 50px,#000 51px)}
+.progress{width:140px;height:6px;background:#dde4e8}
+.progress div{height:100%;background:#7cb342}
+#message{position:fixed;bottom:16px;left:50%;transform:translateX(-50%);background:#c62828;color:#fff;padding:10px 16px;border-radius:4px;display:none;z-index:2;max-width:90%}
+label{display:inline-flex;gap:4px;align-items:center}
+.warn{background:#fff3cd}
+.pie{display:flex;flex-wrap:wrap;align-items:center;justify-content:center;gap:24px;padding:10px}
+.pie .donut{margin:6px}
+button.strong{font-weight:700;padding:0;text-align:left}
+.entry{cursor:pointer}
+.entry:hover{background:#f7fafb}
+.small{font-size:12px}
+.meta{display:flex;flex-wrap:wrap;gap:12px;align-items:center;margin-left:auto}
+.clocks{color:#555;white-space:nowrap}
+.money{border:0;background:none;font-weight:700;font-size:16px;color:#b0bec5;padding:2px 6px}
+.money.on{background:none;color:#03a9f4}
+#clock{font-size:18px}
+.head{font-size:12px;color:#555}
+.menu{position:relative}
+.menu summary{list-style:none;cursor:pointer;padding:2px 8px;font-size:18px;color:#777}
+.menu summary::-webkit-details-marker{display:none}
+.menu>div{position:absolute;right:0;top:100%;z-index:1;display:flex;flex-direction:column;align-items:flex-start;min-width:120px;background:#fff;border:1px solid #dde4e8;box-shadow:0 2px 8px rgba(0,0,0,.15)}
+.printonly{display:none}
+@media print{
+  nav,#who,.badge,button,select,input,label,a,#message{display:none!important}
+  .printonly{display:block}
+  .noprint{display:none!important}
+  main{margin:0!important;padding:0}
+  body{background:#fff}
+  *{-webkit-print-color-adjust:exact;print-color-adjust:exact}
+}
+/* Clockify-style left menu on wide screens */
+.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:14px;margin-bottom:14px}
+.stat{padding:14px;margin:0}
+.big{font-size:24px;font-weight:600}
+@media(min-width:800px){
+  nav{position:fixed;top:53px;bottom:0;left:0;width:180px;flex-direction:column;flex-wrap:nowrap;background:#fff;border-right:1px solid #dde4e8;padding:8px 0;overflow-y:auto}
+  nav button{border:0;border-radius:0;text-align:left;text-transform:uppercase;font-size:12px;padding:10px 18px}
+  nav button.on{background:#e4eaee;color:#111;font-weight:600}
+  header{position:sticky;top:0;height:53px;z-index:1}
+  header #who{margin-left:auto}
+  main{margin:0 0 0 180px;max-width:none}
+}

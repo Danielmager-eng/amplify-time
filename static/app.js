@@ -1,0 +1,740 @@
+'use strict';
+// All text is added with textContent / createTextNode, so typed values are never treated as HTML.
+let data, view = 'tracker', manual = false, draft = blank(), editing = null, runForm = null;
+const $ = id => document.getElementById(id);
+const filters = { from: iso(new Date(new Date().getFullYear(), new Date().getMonth(), 1)),
+  to: iso(new Date(new Date().getFullYear(), new Date().getMonth() + 1, 0)),
+  user: '', group: '', client: '', project: '', tag: '', billable: '', q: '', round: false, group1: 'user', group2: 'project' };
+let reportTab = 'summary', savedId = '';
+const saveForm = { name: '', shared: false };
+const live = (kind, list, keep) => list.filter(x => x.id == keep || !data.archived.some(a => a.kind === kind && a.id === x.id));
+const isAdmin = () => data.me.role !== 'member';
+
+function el(tag, props = {}, ...kids) {
+  const node = document.createElement(tag);
+  for (const [k, v] of Object.entries(props)) {
+    if (k === 'style') node.style.cssText = v;
+    else if (k in node) node[k] = v;
+    else node.setAttribute(k, v);
+  }
+  node.append(...kids.flat().filter(k => k !== null && k !== undefined && k !== false));
+  return node;
+}
+const button = (text, onclick, cls = '') => el('button', { type: 'button', textContent: text, onclick: guard(onclick), className: cls });
+const input = (value, set, props = {}) => el('input', { value: value ?? '', oninput: e => set(e.target.value), ...props });
+function select(options, value, set, blankLabel) {
+  const s = el('select', { onchange: guard(e => set(e.target.value)) },
+    blankLabel !== undefined && el('option', { value: '' }, blankLabel),
+    options.map(([v, label]) => el('option', { value: v }, label)));
+  s.value = value ?? '';
+  return s;
+}
+const check = (text, value, set) => el('label', {}, el('input', { type: 'checkbox', checked: !!value, onchange: guard(e => set(e.target.checked)) }), text);
+const card = (...kids) => el('div', { className: 'card' }, ...kids);
+const table = (head, rows) => el('div', { className: 'scroll' }, el('table', {},
+  el('tr', {}, head.map(h => el('th', {}, h))), rows.map(r => el('tr', {}, r.map(c => el('td', {}, c))))));
+const dot = color => el('span', { className: 'dot', style: `background:${color || '#999'}` });
+
+function guard(fn) {
+  return async (...args) => { try { await fn(...args); } catch (e) { say(e.message); } };
+}
+function say(text) {
+  const m = $('message');
+  m.textContent = text;
+  m.style.display = 'block';
+  clearTimeout(say.timer);
+  say.timer = setTimeout(() => m.style.display = 'none', 6000);
+}
+async function api(method, path, body) {
+  const res = await fetch('/api/' + path, { method, headers: { 'X-App': '1', 'Content-Type': 'application/json' },
+    body: body ? JSON.stringify(body) : undefined });
+  const out = await res.json();
+  if (res.status === 401) { await signIn(); }
+  if (!res.ok) throw new Error(out.error);
+  return out;
+}
+
+function pad(n) { return String(n).padStart(2, '0'); }
+function iso(d) { return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`; }
+function hhmm(d) { return `${pad(d.getHours())}:${pad(d.getMinutes())}`; }
+function duration(s) { return `${pad(Math.floor(s / 3600))}:${pad(Math.floor(s / 60) % 60)}:${pad(Math.floor(s % 60))}`; }
+function clock12(d) { return d.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' }).replace(' ', ''); }
+function dayLabel(day) {
+  const today = iso(new Date());
+  if (day === today) return 'Today';
+  if (day === addDays(today, -1)) return 'Yesterday';
+  return new Date(day + 'T12:00').toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric' });
+}
+function weekLabel(week) {
+  const now = weekOf(iso(new Date()));
+  if (week === now) return 'This week';
+  if (week === addDays(now, -7)) return 'Last week';
+  const short = d => new Date(d + 'T12:00').toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
+  return `${short(week)} - ${short(addDays(week, 6))}`;
+}
+// The $ switch: blue when billable, grey when not.
+function billableToggle(form) {
+  const b = el('button', { type: 'button', textContent: '$' });
+  const show = () => { b.className = form.billable ? 'money on' : 'money'; b.title = form.billable ? 'Billable (click to change)' : 'Not billable (click to change)'; };
+  b.onclick = () => { form.billable = !form.billable; show(); };
+  show();
+  return b;
+}
+function weekOf(day) { const d = new Date(day + 'T12:00'); d.setDate(d.getDate() - d.getDay()); return iso(d); }
+function addDays(day, n) { const d = new Date(day + 'T12:00'); d.setDate(d.getDate() + n); return iso(d); }
+const sum = list => list.reduce((t, e) => t + e.seconds, 0);
+function blank() {
+  const now = new Date();
+  return { description: '', project_id: '', task_id: '', tag_ids: [], billable: true, requester: '', area: '',
+    date: iso(now), from: hhmm(now), to: hhmm(now) };
+}
+function times(form) {
+  const start = new Date(`${form.date}T${form.from}`);
+  const end = new Date(`${form.date}T${form.to}`);
+  if (end < start) end.setDate(end.getDate() + 1); // crosses midnight
+  return { start: Math.floor(start / 1000), end: Math.floor(end / 1000), tz: -start.getTimezoneOffset() };
+}
+const payload = e => ({ description: e.description, project_id: e.project_id, task_id: e.task_id, tag_ids: e.tag_ids,
+  billable: !!e.billable, requester: e.requester, area: e.area, start: e.start, end: e.end, tz: e.tz });
+
+// Fields shared by the new-entry bar and the edit form.
+function fields(form) {
+  const project = data.projects.find(p => p.id == form.project_id);
+  const tasks = data.tasks.filter(t => t.project_id == form.project_id);
+  const tags = el('details', {}, el('summary', {}, `Tags (${form.tag_ids.length})`),
+    data.tags.filter(t => form.tag_ids.includes(t.id) || live('tags', [t]).length).map(t => el('div', {}, check(t.name, form.tag_ids.includes(t.id), on => {
+      form.tag_ids = on ? [...form.tag_ids, t.id] : form.tag_ids.filter(x => x !== t.id);
+      tags.firstChild.textContent = `Tags (${form.tag_ids.length})`;
+    }))));
+  return [
+    input(form.description, v => form.description = v, { placeholder: 'What have you worked on? *', className: 'grow' }),
+    projectSelect(form),
+    tasks.length ? select(tasks.map(t => [t.id, t.name]), form.task_id, v => form.task_id = v, 'No task') : null,
+    tags,
+    billableToggle(form),
+    project?.custom_fields ? customField(form, 'requester', 'Requester') : null,
+    project?.custom_fields ? customField(form, 'area', 'Delivery Area') : null,
+  ];
+}
+// Projects grouped under their client, as in Clockify's picker.
+function projectSelect(form) {
+  const list = data.projects.filter(p => p.active || p.id == form.project_id);
+  const s = el('select', { onchange: guard(e => { form.project_id = e.target.value; form.task_id = ''; return render(); }) },
+    el('option', { value: '' }, 'Project *'),
+    [...Map.groupBy(list, p => p.client)].map(([client, items]) =>
+      el('optgroup', { label: client }, items.map(p => el('option', { value: p.id }, p.name)))));
+  s.value = form.project_id ?? '';
+  return s;
+}
+// Pressing Enter in a text box does the same as the bar's main button.
+function enterKey(bar) {
+  bar.addEventListener('keydown', e => {
+    if (e.key === 'Enter' && e.target.tagName === 'INPUT' && e.target.type !== 'checkbox') bar.querySelector('button.primary')?.click();
+  });
+  return bar;
+}
+// A dropdown once an admin has added options (or an import brought them in); free text until then.
+function customField(form, field, label) {
+  const names = data.options.filter(o => o.field === field).map(o => o.name);
+  if (!names.length) return input(form[field], v => form[field] = v, { placeholder: label });
+  if (form[field] && !names.includes(form[field])) names.push(form[field]);
+  return select(names.map(n => [n, n]), form[field], v => form[field] = v, `Select ${label}`);
+}
+function timeInputs(form) {
+  return [input(form.date, v => form.date = v, { type: 'date' }), input(form.from, v => form.from = v, { type: 'time' }),
+    input(form.to, v => form.to = v, { type: 'time' })];
+}
+
+async function tracker() {
+  const from = addDays(iso(new Date()), -35);
+  const entries = await api('GET', `entries?from=${from}&user=${data.me.id}`);
+  const running = entries.find(e => e.end === null);
+  const out = [];
+  if (running) {
+    // kept outside the fetched data so typed changes survive a redraw while the timer runs
+    if (runForm?.id !== running.id) runForm = { ...running };
+    const form = runForm;
+    const clock = el('span', { className: 'time', id: 'clock', 'data-start': running.start }, duration(running.seconds));
+    if (running.seconds > 8 * 3600) {
+      out.push(el('div', { className: 'card bar warn' },
+        `This timer has been running for ${Math.floor(running.seconds / 3600)} hours. If you forgot to stop it, stop it and then edit the end time.`));
+    }
+    out.push(card(el('div', { className: 'bar' }, fields(form), clock,
+      button('Stop', async () => {
+        await api('PUT', `entries/${running.id}`, payload({ ...form, end: Math.max(running.start + 1, Math.floor(Date.now() / 1000)) }));
+        draft = blank();
+        await refresh();
+      }, 'primary'),
+      button('Discard', async () => {
+        if (confirm('Discard this running timer?')) { await api('DELETE', `entries/${running.id}`); await refresh(); }
+      }))));
+  } else {
+    out.push(card(enterKey(el('div', { className: 'bar' }, fields(draft), manual ? timeInputs(draft) : null,
+      button(manual ? 'Add' : 'Start', async () => {
+        const now = Math.floor(Date.now() / 1000);
+        const when = manual ? times(draft) : { start: now, end: null, tz: -new Date().getTimezoneOffset() };
+        await api('POST', 'entries', payload({ ...draft, ...when }));
+        if (manual) draft = blank();
+        await refresh();
+      }, 'primary'),
+      button(manual ? 'Use timer' : 'Manual', () => { manual = !manual; return render(); }, 'link')))));
+  }
+
+  const weeks = Map.groupBy(entries.filter(e => e.end !== null), e => weekOf(e.day));
+  for (const week of [...weeks.keys()].sort().reverse()) {
+    const list = weeks.get(week);
+    const status = data.weeks.find(w => w.week === week && w.user_id === data.me.id)?.status || 'open';
+    const act = action => async () => { await api('POST', 'weeks', { week, action }); await refresh(); };
+    out.push(el('div', { className: 'bar' }, el('strong', {}, weekLabel(week)),
+      status !== 'open' && el('span', { className: 'chip' }, status),
+      (status === 'open' || status === 'rejected') && button('Submit for approval', act('submit'), 'link'),
+      status === 'submitted' && button('Withdraw', act('withdraw'), 'link'),
+      el('span', { className: 'grow' }), 'Week total:', el('span', { className: 'time' }, duration(sum(list)))));
+    const days = Map.groupBy(list, e => e.day);
+    for (const [day, items] of days) {
+      out.push(card(el('div', { className: 'bar head' }, dayLabel(day),
+        el('span', { className: 'time' }, duration(sum(items)))), items.map(entryRow)));
+    }
+  }
+  if (!weeks.size) out.push(card(el('div', { className: 'bar muted' }, 'No time logged in the last five weeks. Start the timer above, or switch to Manual to add past time.')));
+  return out;
+}
+
+function entryRow(e) {
+  if (editing?.id === e.id) {
+    return enterKey(el('div', { className: 'row' }, fields(editing), timeInputs(editing),
+      button('Save', async () => {
+        await api('PUT', `entries/${e.id}`, payload({ ...editing, ...times(editing) }));
+        editing = null;
+        await refresh();
+      }, 'primary'),
+      button('Cancel', () => { editing = null; return render(); })));
+  }
+  const start = new Date(e.start * 1000), end = new Date(e.end * 1000);
+  const startEdit = () => { editing = { ...e, date: iso(start), from: hhmm(start), to: hhmm(end) }; return render(); };
+  const menu = el('details', { className: 'menu' }, el('summary', { title: 'More actions' }, '⋮'), el('div', {},
+    button('Edit', startEdit, 'link'),
+    button('Duplicate', async () => { await api('POST', 'entries', payload(e)); await refresh(); }, 'link'),
+    button('Delete', async () => {
+      if (confirm('Delete this entry?')) { await api('DELETE', `entries/${e.id}`); await refresh(); }
+    }, 'link')));
+  return el('div', { className: 'row' },
+    el('span', { className: 'grow entry', title: 'Click to edit', onclick: guard(startEdit) },
+      e.description || el('span', { className: 'muted' }, '(no description)'), ' ',
+      el('span', { style: `color:${e.color || '#777'}` }, dot(e.color), e.project || 'No project'),
+      e.client ? el('span', { className: 'muted' }, ` - ${e.client}`) : null, e.task ? ` / ${e.task}` : '',
+      e.requester || e.area ? el('div', { className: 'muted small' }, [e.requester, e.area].filter(Boolean).join(' · ')) : null),
+    el('span', { className: 'meta' },
+      e.tags.map(t => el('span', { className: 'chip' }, t)),
+      el('span', { className: e.billable ? 'money on' : 'money', title: e.billable ? 'Billable' : 'Not billable' }, '$'),
+      el('span', { className: 'clocks' }, `${clock12(start)} - ${clock12(end)}`, iso(start) !== iso(end) ? el('sup', {}, '+1') : null),
+      el('span', { className: 'time' }, duration(e.seconds)),
+      button('▷', async () => {
+        await api('POST', 'entries', payload({ ...e, start: Math.floor(Date.now() / 1000), end: null, tz: -new Date().getTimezoneOffset() }));
+        draft = blank();
+        await refresh();
+      }, 'link'),
+      menu));
+}
+
+function query() {
+  const q = new URLSearchParams();
+  for (const k of ['from', 'to', 'user', 'group', 'client', 'project', 'tag', 'billable', 'q']) if (filters[k]) q.set(k, filters[k]);
+  if (filters.round) q.set('round', '1');
+  return q.toString();
+}
+// Move the report range back or forward by its own length (whole months stay whole months).
+function shiftRange(n) {
+  const f = new Date(filters.from + 'T12:00'), t = new Date(filters.to + 'T12:00');
+  const wholeMonth = f.getDate() === 1 && f.getMonth() === t.getMonth() && f.getFullYear() === t.getFullYear()
+    && iso(new Date(t.getFullYear(), t.getMonth() + 1, 0)) === filters.to;
+  if (wholeMonth) {
+    filters.from = iso(new Date(f.getFullYear(), f.getMonth() + n, 1));
+    filters.to = iso(new Date(f.getFullYear(), f.getMonth() + n + 1, 0));
+  } else {
+    const days = Math.round((t - f) / 864e5) + 1;
+    filters.from = addDays(filters.from, n * days);
+    filters.to = addDays(filters.to, n * days);
+  }
+}
+// Save rows as a CSV file from the browser. Typed text cannot become a spreadsheet formula.
+function download(name, rows) {
+  const cell = v => {
+    const typed = typeof v !== 'number'; // a negative number is not a formula
+    v = String(v ?? '');
+    if (typed && /^[=+\-@\t\r]/.test(v)) v = "'" + v;
+    return /[",\r\n]/.test(v) ? `"${v.replace(/"/g, '""')}"` : v;
+  };
+  const url = URL.createObjectURL(new Blob(['﻿' + rows.map(r => r.map(cell).join(',')).join('\r\n')], { type: 'text/csv' }));
+  saveFile(name, url);
+}
+function saveFile(name, url) {
+  el('a', { href: url, download: name }).click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+async function reports() {
+  try { // remember the view, but not the dates (a saved "this month" would go stale)
+    const { from, to, ...keep } = filters;
+    localStorage.setItem('reportView', JSON.stringify({ ...keep, tab: reportTab, who: data.me.id }));
+  } catch { /* private window: carry on without remembering */ }
+  const entries = await api('GET', `entries?${query()}`);
+  const money = data.me.can_rates;
+  const set = key => v => { filters[key] = v; return render(); };
+  const pick = (key, list, label) => select(list.map(x => [x.id, x.name]), filters[key], set(key), label);
+  const date = key => el('input', { type: 'date', value: filters[key], onchange: guard(e => set(key)(e.target.value)) });
+  const usd = n => 'USD ' + n.toFixed(2);
+  const today = iso(new Date()), now = new Date(), year = today.slice(0, 4);
+  const monthSpan = n => [iso(new Date(now.getFullYear(), now.getMonth() + n, 1)), iso(new Date(now.getFullYear(), now.getMonth() + n + 1, 0))];
+  const ranges = { 'This week': [weekOf(today), addDays(weekOf(today), 6)], 'Last week': [addDays(weekOf(today), -7), addDays(weekOf(today), -1)],
+    'This month': monthSpan(0), 'Last month': monthSpan(-1), 'This year': [`${year}-01-01`, `${year}-12-31`] };
+  const current = Object.keys(ranges).find(k => ranges[k][0] === filters.from && ranges[k][1] === filters.to) || '';
+  const step = n => () => { shiftRange(n); return render(); };
+  const chosen = [['user', data.users], ['group', data.groups], ['client', data.clients], ['project', data.projects], ['tag', data.tags]]
+    .map(([k, list]) => list.find(x => x.id == filters[k])?.name).filter(Boolean);
+  const bar = el('div', { className: 'bar' },
+    select(Object.keys(ranges).map(k => [k, k]), current, v => { if (v) [filters.from, filters.to] = ranges[v]; return render(); }, 'Custom range'),
+    button('‹', step(-1)), date('from'), 'to', date('to'), button('›', step(1)),
+    data.users.length > 1 ? pick('user', data.users, 'All team') : null,
+    data.groups.length ? pick('group', data.groups, 'All groups') : null,
+    pick('client', data.clients, 'All clients'), pick('project', data.projects, 'All projects'), pick('tag', data.tags, 'All tags'),
+    select([['yes', 'Billable only'], ['no', 'Non-billable only']], filters.billable, set('billable'), 'Billable and non-billable'),
+    el('input', { type: 'search', placeholder: 'Description contains… (press Enter)', value: filters.q, onchange: guard(e => set('q')(e.target.value)) }),
+    check('Rounding (up to 15 min)', filters.round, set('round')),
+    el('strong', { className: 'printonly' }, `AmplifyOps time report: ${filters.from} to ${filters.to}`
+      + (chosen.length ? ` · ${chosen.join(' · ')}` : '') + (filters.round ? ' · rounded up to 15 min' : '')));
+  const exports = el('div', { className: 'bar noprint' }, 'Export:',
+    el('a', { href: `/api/export.csv?${query()}`, title: 'Every entry, with the same columns as Clockify’s Detailed CSV' }, 'Detailed CSV (Clockify layout)'),
+    button('Summary CSV', () => download(`Time_Report_Summary_${filters.from}_${filters.to}.csv`, [summaryHead, ...flat]), 'link'),
+    button('Excel (summary + detailed)', async () => {
+      const res = await fetch(`/api/export.xlsx?${query()}`, { method: 'POST', headers: { 'X-App': '1', 'Content-Type': 'application/json' },
+        body: JSON.stringify({ summary: [summaryHead, ...flat.map(r => r.map((v, i) => i > 2 ? +v : v))],
+          allocation: allocRows.length ? [allocHead, ...allocRows] : null }) });
+      if (!res.ok) throw new Error((await res.json()).error);
+      saveFile(`Time_Report_${filters.from}_${filters.to}.xlsx`, URL.createObjectURL(await res.blob()));
+    }, 'link'),
+    button('Print / save as PDF', () => window.print(), 'link'));
+  // Saved reports: a named set of filters. A named range such as "This month" stays relative; other dates are kept as picked.
+  const picked = data.reports.find(r => r.id == savedId);
+  const clear = { user: '', group: '', client: '', project: '', tag: '', billable: '', q: '', round: false };
+  const applySaved = id => {
+    savedId = id;
+    const r = data.reports.find(x => x.id == id);
+    if (!r) return render();
+    const { tab, range, ...s } = r.settings;
+    Object.assign(filters, clear);
+    for (const k of Object.keys(s)) if (k in filters && typeof s[k] === typeof filters[k]) filters[k] = s[k];
+    if (ranges[range]) [filters.from, filters.to] = ranges[range];
+    if (!keys[filters.group1]) filters.group1 = 'user';
+    if (!keys[filters.group2]) filters.group2 = 'project';
+    if (['summary', 'detailed', 'weekly'].includes(tab)) reportTab = tab;
+    Object.assign(saveForm, { name: r.name, shared: !!r.shared });
+    return render();
+  };
+  const saveView = async () => {
+    const { from, to, ...keep } = filters;
+    const settings = { ...keep, tab: reportTab, ...(current ? { range: current } : { from, to }) };
+    savedId = String((await api('POST', 'reports', { name: saveForm.name, shared: saveForm.shared, settings })).id);
+    return refresh();
+  };
+  const saved = el('div', { className: 'bar noprint' }, 'Saved reports:',
+    data.reports.length ? select(data.reports.map(r => [r.id, r.name + (r.shared ? ' (shared)' : '')]), savedId, applySaved, 'Choose…') : null,
+    input(saveForm.name, v => { saveForm.name = v; }, { placeholder: 'Name this view', maxLength: 60 }),
+    isAdmin() ? check('Share with everyone', saveForm.shared, v => { saveForm.shared = v; }) : null,
+    button('Save view', saveView),
+    picked && (picked.mine || isAdmin()) ? button('Delete', async () => {
+      await api('DELETE', `reports/${picked.id}`);
+      savedId = ''; saveForm.name = '';
+      return refresh();
+    }, 'link') : null);
+  const totals = el('div', { className: 'bar head' },
+    el('span', {}, 'Total: ', el('b', {}, duration(sum(entries))), '   Billable: ', el('b', {}, duration(sum(entries.filter(e => e.billable))))),
+    money ? el('span', {}, `Amount: ${usd(entries.reduce((t, e) => t + e.amount, 0))}   Cost: ${usd(entries.reduce((t, e) => t + e.cost, 0))}`) : null);
+
+  const days = [];
+  for (let d = filters.from; d <= filters.to && days.length < 92; d = addDays(d, 1)) days.push(d);
+  const byDay = Map.groupBy(entries, e => e.day);
+  const max = Math.max(1, ...days.map(d => sum(byDay.get(d) || [])));
+  const chart = el('div', { className: 'chart' }, days.map(d => el('div', { className: 'col', title: `${d}: ${duration(sum(byDay.get(d) || []))}` },
+    (byDay.get(d) || []).map(e => el('div', { style: `height:${e.seconds / max * 100}%;background:${e.color || '#999'}` })))));
+
+  for (const e of entries) { e.tag = e.tags.join(', '); e.month = e.day.slice(0, 7); }
+  const keys = { user: 'User', project: 'Project', client: 'Client', description: 'Description', tag: 'Tag', task: 'Task', day: 'Date', month: 'Month' };
+  const groups = [], flat = [], all = sum(entries) || 1;
+  const hours = s => (s / 3600).toFixed(2);
+  const billed = items => sum(items.filter(e => e.billable));
+  const amount = items => items.reduce((t, e) => t + (e.amount || 0), 0);
+  const summaryHead = [keys[filters.group1], keys[filters.group2], 'Duration (h)', 'Duration (decimal)', 'Billable (decimal)', ...(money ? ['Amount (USD)'] : [])];
+  const line = (label, items) => [label, duration(sum(items)), hours(sum(items)), duration(billed(items)),
+    `${(sum(items) / all * 100).toFixed(0)}%`, ...(money ? [usd(amount(items))] : [])];
+  const csvLine = (a, b, items) => [a, b, duration(sum(items)), hours(sum(items)), hours(billed(items)), ...(money ? [amount(items).toFixed(2)] : [])];
+  const first = [...Map.groupBy(entries, e => e[filters.group1] || '(none)')].sort((a, b) => a[0].localeCompare(b[0]));
+  // Clicking a person or project opens their entries in the Detailed tab.
+  const drillKey = { user: 'user_id', project: 'project_id' }[filters.group1];
+  const drill = (name, list) => drillKey && list[0][drillKey]
+    ? el('button', { type: 'button', className: 'link strong', title: 'Show these entries', textContent: name, onclick: guard(() => {
+      filters[filters.group1] = String(list[0][drillKey]);
+      reportTab = 'detailed';
+      return render();
+    }) })
+    : el('b', {}, name);
+  for (const [name, list] of first) {
+    groups.push(line(drill(name, list), list));
+    const subs = [...Map.groupBy(list, e => e[filters.group2] || '(none)')].sort((a, b) => sum(b[1]) - sum(a[1]));
+    for (const [sub, items] of subs) {
+      groups.push(line(el('span', { style: 'padding-left:24px' }, sub), items));
+      flat.push(csvLine(name, sub, items));
+    }
+  }
+  if (entries.length) {
+    groups.push(line(el('b', {}, 'Total'), entries));
+    flat.push(csvLine('Total', '', entries));
+  }
+  const palette = ['#558b2f', '#1de9b6', '#ef9a9a', '#651fff', '#90a4ae', '#9c27b0', '#03a9f4', '#00838f', '#ffb300', '#e91e63'];
+  let at = 0;
+  const total = sum(entries) || 1;
+  const slices = first.map(([, list], i) => `${palette[i % palette.length]} ${at}% ${at += sum(list) / total * 100}%`);
+  const grouping = el('div', { className: 'bar' }, 'Group by:',
+    select(Object.entries(keys), filters.group1, set('group1')), select(Object.entries(keys), filters.group2, set('group2')));
+
+  // Hours against allocation: shown when one project with an estimate is picked.
+  const proj = data.projects.find(p => p.id == filters.project);
+  let allocation = null;
+  const allocRows = [], allocHead = [proj?.estimate_monthly ? 'Month' : 'Period', 'Logged (h)', 'Logged (decimal)', 'Allocated (decimal)', 'Remaining (decimal)', 'Used (%)'];
+  if (proj?.estimate_hours && (isAdmin() || data.managed.includes(proj.id))) {
+    const months = [];
+    for (let d = new Date(filters.from.slice(0, 7) + '-01T12:00'); iso(d) <= filters.to && months.length < 24; d.setMonth(d.getMonth() + 1)) months.push(iso(d).slice(0, 7));
+    const periods = proj.estimate_monthly ? months : ['All time'];
+    const lines = periods.map(mo => {
+      const monthly = mo !== 'All time';
+      const s = monthly ? sum(entries.filter(e => e.day.startsWith(mo))) : (data.project_seconds?.[proj.id] || 0);
+      const left = proj.estimate_hours * 3600 - s, pct = s / (proj.estimate_hours * 3600) * 100;
+      const lastDay = monthly ? iso(new Date(+mo.slice(0, 4), +mo.slice(5), 0)) : '';
+      const partial = monthly && (mo + '-01' < filters.from || lastDay > filters.to);
+      allocRows.push([mo + (partial ? ' (part of month in range)' : ''), duration(s), +hours(s), proj.estimate_hours, +(left / 3600).toFixed(2), +pct.toFixed(0)]);
+      return [mo + (partial ? ' (part of month in range)' : ''), duration(s), `${proj.estimate_hours.toFixed(2)}h`,
+        el('span', { style: left < 0 ? 'color:#c62828;font-weight:600' : '' }, left < 0 ? `Over by ${duration(-left)}` : `${duration(left)} left`),
+        el('div', {}, `${pct.toFixed(0)}% `, el('div', { className: 'progress' }, el('div', { style: `width:${Math.min(100, pct)}%;${pct > 100 ? 'background:#e53935' : ''}` })))];
+    });
+    const narrowed = filters.user || filters.group || filters.tag || filters.billable || filters.q;
+    allocation = card(el('div', { className: 'bar head' }, `Hours against allocation · ${proj.name}`,
+      button('Allocation CSV', () => download(`Allocation_${filters.from}_${filters.to}.csv`, [allocHead, ...allocRows]), 'link')),
+      table([proj.estimate_monthly ? 'Month' : 'Period', 'Logged', 'Allocated', 'Remaining', 'Used'], lines),
+      narrowed && proj.estimate_monthly ? el('div', { className: 'bar muted' }, 'Other filters are on, so this counts only the matching entries.') : null);
+  }
+  const span = e => e.end ? `${clock12(new Date(e.start * 1000))} - ${clock12(new Date(e.end * 1000))}` : 'running';
+  const detail = entries.map(e => [e.day, el('span', { className: 'clocks' }, span(e)), e.user, e.description,
+    el('span', {}, dot(e.color), e.project || '', e.task ? ` / ${e.task}` : ''), e.client || '', e.tag, e.billable ? 'Yes' : 'No',
+    el('span', { className: 'time' }, duration(e.seconds)), hours(e.seconds), e.requester, e.area]);
+  const tabs = el('div', { className: 'bar' }, [['summary', 'Summary'], ['detailed', 'Detailed'], ['weekly', 'Weekly']].map(([key, label]) =>
+    button(label, () => {
+      reportTab = key;
+      if (key === 'weekly') { filters.from = weekOf(filters.to); filters.to = addDays(filters.from, 6); }
+      return render();
+    }, reportTab === key ? 'on' : '')));
+  if (reportTab === 'weekly') {
+    const start = weekOf(filters.from);
+    const week = [0, 1, 2, 3, 4, 5, 6].map(n => addDays(start, n));
+    const inWeek = entries.filter(e => week.includes(e.day));
+    const cells = list => [...week.map(d => { const s = sum(list.filter(e => e.day === d)); return s ? duration(s) : '-'; }),
+      el('b', {}, duration(sum(list)))];
+    const lines = [...Map.groupBy(inWeek, e => e[filters.group1] || '(none)')].map(([name, list]) => [name, ...cells(list)]);
+    const move = n => () => { filters.from = addDays(start, n); filters.to = addDays(start, n + 6); return render(); };
+    return [tabs, card(bar, saved, exports, el('div', { className: 'bar head' }, button('‹ Previous week', move(-7), 'link'),
+      `Week of ${start}`, button('Next week ›', move(7), 'link')),
+      el('div', { className: 'bar' }, 'Rows:', select(Object.entries(keys), filters.group1, set('group1'))),
+      table([keys[filters.group1], ...week.map(d => new Date(d + 'T12:00').toDateString().slice(0, 10)), 'Total'],
+        [...lines, [el('b', {}, 'Total'), ...cells(inWeek)]]))];
+  }
+  const detailed = card(el('div', { className: 'bar head' }, `Detailed · ${entries.length} entries`),
+    table(['Date', 'Time', 'User', 'Description', 'Project', 'Client', 'Tags', 'Billable', 'Duration', 'Decimal', 'Requester', 'Delivery Area'], detail));
+  if (reportTab === 'detailed') return [tabs, card(bar, saved, exports, totals), detailed];
+  return [tabs, card(bar, saved, exports, totals, chart),
+    card(grouping, table(['Title', 'Duration', 'Decimal', 'Billable', 'Share', ...(money ? ['Amount'] : [])], groups),
+      entries.length ? el('div', { className: 'pie' }, el('div', { className: 'donut', style: `background:conic-gradient(${slices.join(',')})` }),
+        el('div', {}, first.map(([name, list], i) => el('div', {}, dot(palette[i % palette.length]), `${name} · ${hours(sum(list))}h`)))) : null),
+    allocation];
+}
+
+async function dashboard() {
+  const today = iso(new Date()), month = today.slice(0, 8) + '01';
+  const entries = await api('GET', `entries?from=${month < weekOf(today) ? month : weekOf(today)}&to=${today}`);
+  const thisMonth = entries.filter(e => e.day >= month);
+  const breakdown = (title, key) => {
+    const groups = [...Map.groupBy(thisMonth, e => e[key] || '(none)')].map(([n, l]) => [n, sum(l)]).sort((a, b) => b[1] - a[1]);
+    return card(el('div', { className: 'bar head' }, title), groups.length ? groups.map(([name, s]) => el('div', { className: 'row' },
+      el('span', { className: 'grow' }, name),
+      el('div', { className: 'progress' }, el('div', { style: `width:${s / groups[0][1] * 100}%` })),
+      el('span', { className: 'time' }, duration(s)))) : el('div', { className: 'bar muted' }, 'No time yet this month.'));
+  };
+  const stat = (label, list) => el('div', { className: 'card stat' }, el('div', { className: 'muted' }, label),
+    el('div', { className: 'big' }, duration(sum(list))));
+  return [el('div', { className: 'stats' }, stat('Today', entries.filter(e => e.day === today)),
+    stat('This week', entries.filter(e => e.day >= weekOf(today))), stat('This month', thisMonth),
+    stat('Billable this month', thisMonth.filter(e => e.billable))),
+    breakdown('This month by project', 'project'), data.users.length > 1 ? breakdown('This month by person', 'user') : null];
+}
+
+async function approvals() {
+  const pending = data.weeks.filter(w => (w.status === 'submitted' || w.status === 'approved')
+    && (isAdmin() || data.team.includes(w.user_id)));
+  const out = [];
+  for (const w of pending) {
+    const entries = await api('GET', `entries?from=${w.week}&to=${addDays(w.week, 6)}&user=${w.user_id}`);
+    const act = action => async () => { await api('POST', 'weeks', { week: w.week, user_id: w.user_id, action }); await refresh(); };
+    out.push(card(el('div', { className: 'bar head' },
+      el('span', {}, `${data.users.find(u => u.id === w.user_id)?.name} · week of ${w.week} · ${duration(sum(entries))}`),
+      el('span', {}, el('span', { className: 'chip' }, w.status), ' ',
+        w.status === 'submitted' ? button('Approve', act('approve'), 'primary') : null, ' ', button('Reject', act('reject')))),
+      el('details', {}, el('summary', { className: 'bar' }, `${entries.length} entries`),
+        table(['Date', 'Description', 'Project', 'Duration'], entries.map(e => [e.day, e.description, e.project, duration(e.seconds)])))));
+  }
+  if (!out.length) out.push(card(el('div', { className: 'bar' }, 'Nothing is waiting for approval.')));
+  // Who logged time last week but has not sent it in yet.
+  const last = addDays(weekOf(iso(new Date())), -7);
+  const logged = await api('GET', `entries?from=${last}&to=${addDays(last, 6)}`);
+  const late = [...Map.groupBy(logged, e => e.user_id)].filter(([id]) => (isAdmin() || data.team.includes(id))
+    && !data.weeks.some(w => w.user_id === id && w.week === last && w.status !== 'open' && w.status !== 'rejected'));
+  if (late.length) {
+    out.push(card(el('div', { className: 'bar head' }, `Not submitted yet for the week of ${last}`),
+      late.map(([, list]) => el('div', { className: 'row' }, el('span', { className: 'grow' }, list[0].user),
+        el('span', { className: 'time' }, duration(sum(list)))))));
+  }
+  return out;
+}
+
+let projectForm = null;
+async function projects() {
+  const admin = isAdmin();
+  const mine = p => admin || data.managed.includes(p.id);
+  const ids = (list, p) => (list || []).filter(m => m.project_id === p.id).map(m => m.user_id);
+  const edit = p => () => {
+    projectForm = p ? { ...p, member_ids: ids(data.members, p), ...(admin ? { manager_ids: ids(data.managers, p) } : {}) }
+      : { name: '', client_id: '', color: '#03a9f4', active: 1, member_ids: [], manager_ids: [] };
+    return render();
+  };
+  const f = projectForm;
+  const form = f && card(el('div', { className: 'bar' },
+    input(f.name, v => f.name = v, { placeholder: 'Project name' }),
+    admin ? select(live('clients', data.clients, f.client_id).map(c => [c.id, c.name]), f.client_id, v => f.client_id = v, 'Client') : null,
+    input(f.color, v => f.color = v, { type: 'color' }),
+    input(f.estimate_hours, v => f.estimate_hours = v, { type: 'number', min: 0, placeholder: 'Estimate (hours)' }),
+    check('Estimate resets monthly', f.estimate_monthly, v => f.estimate_monthly = v),
+    check('Requester / Delivery Area fields', f.custom_fields, v => f.custom_fields = v),
+    check('Private', f.private, v => f.private = v),
+    check('Active', f.active, v => f.active = v)),
+  el('div', { className: 'bar' }, 'Access when private:', data.users.filter(u => u.active && u.role === 'member').map(u =>
+    check(u.name, f.member_ids.includes(u.id), on => f.member_ids = on ? [...f.member_ids, u.id] : f.member_ids.filter(x => x !== u.id))),
+    data.groups.map(g => button(`+ ${g.name} group`, () => {
+      const add = data.group_members.filter(m => m.group_id === g.id).map(m => m.user_id);
+      f.member_ids = [...new Set([...f.member_ids, ...add])];
+      return render();
+    }, 'link'))),
+  admin ? el('div', { className: 'bar' }, 'Project managers:', data.users.filter(u => u.active).map(u =>
+    check(u.name, f.manager_ids.includes(u.id), on => f.manager_ids = on ? [...f.manager_ids, u.id] : f.manager_ids.filter(x => x !== u.id)))) : null,
+  el('div', { className: 'bar' },
+    button('Save project', async () => {
+      await api(f.id ? 'PUT' : 'POST', f.id ? `projects/${f.id}` : 'projects', f);
+      projectForm = null;
+      await refresh();
+    }, 'primary'),
+    f.id ? button('Add task', async () => {
+      const name = prompt('Task name');
+      if (name) { await api('POST', 'tasks', { project_id: f.id, name }); await refresh(); }
+    }) : null,
+    button('Cancel', () => { projectForm = null; return render(); })));
+
+  const progress = p => {
+    if (!mine(p)) return '';
+    const hours = (data.project_seconds[p.id] || 0) / 3600;
+    if (!p.estimate_hours) return `${hours.toFixed(2)}h`;
+    const pct = hours / p.estimate_hours * 100;
+    return el('div', {}, `${hours.toFixed(2)}h of ${p.estimate_hours}h (${pct.toFixed(0)}%)${p.estimate_monthly ? ' this month' : ''}`,
+      el('div', { className: 'progress' }, el('div', { style: `width:${Math.min(100, pct)}%;${pct > 100 ? 'background:#e53935' : ''}` })));
+  };
+  const rows = data.projects.map(p => [el('span', {}, dot(p.color), p.name, p.active ? '' : ' (archived)'), p.client,
+    p.private ? 'Private' : 'Public', ...(admin || data.managed.length
+      ? [progress(p), mine(p) ? button('Edit', edit(p), 'link') : ''] : [])]);
+  return [admin ? el('div', { className: 'bar' }, button('Create new project', edit(null), 'primary')) : null, form,
+    card(table(['Name', 'Client', 'Access', ...(admin || data.managed.length ? ['Tracked', ''] : [])], rows))];
+}
+
+const newUser = { name: '', email: '', role: 'member' };
+async function team() {
+  const me = data.me, owner = me.role === 'owner';
+  const save = (u, change) => async () => { await api('PUT', `users/${u.id}`, change); await refresh(); };
+  const rateCell = u => {
+    const r = { billable: '', cost: '', ...data.rates.find(x => x.user_id === u.id) };
+    return el('span', {}, input(r.billable, v => r.billable = v, { type: 'number', min: 0, step: '0.01', placeholder: 'Billable', style: 'width:100px' }),
+      input(r.cost, v => r.cost = v, { type: 'number', min: 0, step: '0.01', placeholder: 'Cost', style: 'width:100px' }),
+      button('Save', async () => { await api('PUT', `rates/${u.id}`, r); await refresh(); say('Rates saved.'); }, 'link'));
+  };
+  const rows = data.users.map(u => {
+    const mayChange = u.role !== 'owner' && (owner || (u.role === 'member' && !u.can_rates));
+    return [el('span', { style: u.active ? '' : 'text-decoration:line-through' }, u.name), u.email,
+      owner && u.role !== 'owner' ? select([['admin', 'Admin'], ['member', 'Member']], u.role, role => save(u, { role })()) : u.role,
+      ...(me.can_rates ? [rateCell(u)] : []),
+      ...(owner ? [check('Sees rates', u.can_rates, v => save(u, { can_rates: v })())] : []),
+      mayChange ? button(u.active ? 'Deactivate' : 'Reactivate', save(u, { active: !u.active }), 'link') : ''];
+  });
+  return [card(el('div', { className: 'bar' },
+    input(newUser.name, v => newUser.name = v, { placeholder: 'Name' }),
+    input(newUser.email, v => newUser.email = v, { placeholder: 'Email', type: 'email' }),
+    owner ? select([['member', 'Member'], ['admin', 'Admin']], newUser.role, v => newUser.role = v) : null,
+    button('Add new member', async () => {
+      await api('POST', 'users', newUser);
+      Object.assign(newUser, { name: '', email: '', role: 'member' });
+      await refresh();
+    }, 'primary'))),
+  card(table(['Name', 'Email', 'Role', ...(me.can_rates ? ['Rates per hour (USD)'] : []), ...(owner ? ['Rate access'] : []), ''], rows)),
+  teamManagers(), groupsCard()];
+}
+
+// A row of tick boxes that saves the whole selection each time one changes.
+function picker(chosen, people, save) {
+  return people.map(u => check(u.name, chosen.includes(u.id), async on => {
+    await save(on ? [...chosen, u.id] : chosen.filter(x => x !== u.id));
+    await refresh();
+  }));
+}
+let managerId = '';
+function teamManagers() {
+  const active = data.users.filter(u => u.active);
+  const chosen = data.team_managers.filter(m => m.manager_id == managerId).map(m => m.user_id);
+  return card(el('div', { className: 'bar head' }, 'Team managers (see and approve their people’s time)'),
+    el('div', { className: 'bar' }, select(active.map(u => [u.id, u.name]), managerId,
+      v => { managerId = v; return render(); }, 'Choose a manager')),
+    managerId ? el('div', { className: 'bar' }, 'Manages:', picker(chosen, active.filter(u => u.id != managerId),
+      user_ids => api('PUT', `team/${managerId}`, { user_ids }))) : null);
+}
+function groupsCard() {
+  let name = '';
+  return card(el('div', { className: 'bar head' }, 'Groups'),
+    el('div', { className: 'bar' }, input('', v => name = v, { placeholder: 'New group' }),
+      button('Add group', async () => { await api('POST', 'groups', { name }); await refresh(); })),
+    data.groups.map(g => el('div', { className: 'row' }, el('strong', { className: 'grow' }, g.name),
+      picker(data.group_members.filter(m => m.group_id === g.id).map(m => m.user_id), data.users.filter(u => u.active),
+        user_ids => api('PUT', `groups/${g.id}`, { user_ids })))));
+}
+
+async function lists() {
+  const block = (title, path, items) => {
+    let name = '';
+    return card(el('div', { className: 'bar head' }, title),
+      el('div', { className: 'bar' }, input('', v => name = v, { placeholder: `New ${title.slice(0, -1).toLowerCase()}` }),
+        button('Add', async () => { await api('POST', path, { name }); await refresh(); }, 'primary')),
+      items.map(i => {
+        const off = !live(path, [i]).length;
+        const change = body => async () => { await api('PUT', `${path}/${i.id}`, body); await refresh(); };
+        return el('div', { className: 'row' }, el('span', { className: off ? 'grow muted' : 'grow' }, i.name, off ? ' (archived)' : ''),
+          button('Rename', async () => { const next = prompt('New name', i.name); if (next) await change({ name: next })(); }, 'link'),
+          button(off ? 'Restore' : 'Archive', change({ archived: !off }), 'link'));
+      }));
+  };
+  const options = (title, field) => {
+    let name = '';
+    return card(el('div', { className: 'bar head' }, `${title} options`),
+      el('div', { className: 'bar' }, input('', v => name = v, { placeholder: `New ${title} option` }),
+        button('Add', async () => { await api('POST', 'options', { field, name }); await refresh(); })),
+      data.options.filter(o => o.field === field).map(o => el('div', { className: 'row' }, el('span', { className: 'grow' }, o.name),
+        button('Remove', async () => { await api('DELETE', 'options', o); await refresh(); }, 'link'))));
+  };
+  return [block('Clients', 'clients', data.clients), block('Tags', 'tags', data.tags),
+    options('Requester', 'requester'), options('Delivery Area', 'area')];
+}
+
+const upload = { csv: '', day_first: false, result: null };
+async function importer() {
+  const run = commit => async () => {
+    upload.result = await api('POST', 'import', { csv: upload.csv, day_first: upload.day_first, commit });
+    if (commit) upload.csv = '';
+    await refresh();
+  };
+  const r = upload.result;
+  return [card(el('div', { className: 'bar head' }, 'Import a Clockify Detailed report (CSV)'),
+    el('div', { className: 'bar' },
+      el('input', { type: 'file', accept: '.csv', onchange: guard(async e => {
+        upload.csv = await e.target.files[0].text();
+        upload.result = null;
+        await run(false)();
+      }) }),
+      check('Dates are day/month/year', upload.day_first, v => { upload.day_first = v; upload.result = null; return render(); }),
+      upload.csv ? button('Check file', run(false)) : null),
+    r ? el('div', { className: 'bar' }, el('b', {}, `${r.committed ? 'Imported' : 'Ready to import'}: ${r.added} entries, ${duration(r.seconds)}.`),
+      ` Already here: ${r.duplicates}. Approved weeks: ${r.approved_weeks}.`) : null,
+    r?.new_projects.length ? el('div', { className: 'row' }, `New projects: ${r.new_projects.join(', ')}`) : null,
+    r ? Object.entries(r.skipped).map(([why, n]) => el('div', { className: 'row' }, `Skipped ${n}: ${why}`)) : null,
+    r && !r.committed && r.added && upload.csv ? el('div', { className: 'bar' }, button(`Import ${r.added} entries`, run(true), 'primary')) : null)];
+}
+
+let auditWho = '';
+async function audit() {
+  const all = await api('GET', 'audit');
+  const people = [...new Set(all.flatMap(a => [a.who, a.about]).filter(Boolean))].sort();
+  const shown = all.filter(a => !auditWho || a.who === auditWho || a.about === auditWho);
+  const when = at => { const d = new Date(at * 1000); return `${iso(d)} ${clock12(d)}`; };
+  return [card(el('div', { className: 'bar' }, el('b', {}, 'Audit log'),
+      select(people.map(n => [n, n]), auditWho, v => { auditWho = v; return render(); }, 'Everyone'),
+      el('span', { className: 'muted' }, 'Edits and deletions of logged time, approvals, and changes to people, rates and projects. Newest first.')),
+    shown.length ? table(['When', 'By', 'Whose', 'What'], shown.map(a => [el('span', { className: 'clocks' }, when(a.at)), a.who, a.about || '', a.what]))
+      : el('div', { className: 'row muted' }, 'Nothing recorded yet.'))];
+}
+
+// third item: who sees the menu link (the server enforces access on its own)
+const screens = { tracker: ['Time tracker', tracker], dashboard: ['Dashboard', dashboard], reports: ['Reports', reports],
+  approvals: ['Approvals', approvals, () => isAdmin() || data.team.length], projects: ['Projects', projects],
+  team: ['Team', team, isAdmin], lists: ['Clients & tags', lists, isAdmin], importer: ['Import', importer, isAdmin],
+  audit: ['Audit log', audit, isAdmin] };
+
+let drawing = 0;
+async function render() {
+  const turn = ++drawing;
+  $('nav').replaceChildren(...Object.entries(screens).filter(([, s]) => !s[2] || s[2]()).map(([key, s]) =>
+    button(s[0], () => { view = key; editing = null; projectForm = null; return render(); }, key === view ? 'on' : '')));
+  $('who').replaceChildren(`${data.me.name} (${data.me.role}) `, button('Switch user', async () => {
+    await api('POST', 'logout', {});
+    await signIn();
+  }, 'link'));
+  const content = await screens[view][1]();
+  if (turn === drawing) $('main').replaceChildren(...content.filter(Boolean));
+}
+async function refresh() { data = await api('GET', 'bootstrap'); await render(); }
+// Bring back the last report view, only for the same person who saved it.
+function restoreView() {
+  try {
+    const { tab, who, ...saved } = JSON.parse(localStorage.getItem('reportView') || '{}');
+    if (who !== data.me.id) return;
+    for (const k of Object.keys(saved)) if (k in filters && k !== 'from' && k !== 'to') filters[k] = saved[k];
+    if (['summary', 'detailed'].includes(tab)) reportTab = tab;
+  } catch { /* nothing saved */ }
+}
+
+async function signIn() {
+  drawing++;
+  data = null; view = 'tracker'; draft = blank(); editing = null; projectForm = null; reportTab = 'summary';
+  Object.assign(filters, { user: '', group: '', client: '', project: '', tag: '', billable: '', q: '' });
+  managerId = ''; savedId = ''; auditWho = ''; Object.assign(saveForm, { name: '', shared: false }); Object.assign(upload, { csv: '', result: null });
+  $('nav').replaceChildren(); $('who').replaceChildren();
+  const users = await (await fetch('/api/test-users')).json();
+  $('main').replaceChildren(card(el('div', { className: 'bar' }, el('strong', {}, 'Test sign-in (Google sign-in is not connected yet). Pick a person:')),
+    el('div', { className: 'bar' }, users.map(u => button(`${u.name} (${u.role})`, async () => {
+      await api('POST', 'login', { user_id: u.id });
+      data = await api('GET', 'bootstrap');
+      restoreView();
+      await render();
+    })))));
+}
+
+setInterval(() => {
+  const clock = $('clock');
+  if (clock) clock.textContent = duration(Math.max(0, Date.now() / 1000 - clock.dataset.start));
+  document.title = clock ? `${clock.textContent} · Amplify Time` : 'Amplify Time (test)'; // running time shows on the browser tab
+}, 1000);
+
+guard(async () => {
+  const res = await fetch('/api/bootstrap');
+  if (!res.ok) return signIn();
+  data = await res.json();
+  restoreView();
+  await render();
+})();
