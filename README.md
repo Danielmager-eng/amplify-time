@@ -23,7 +23,8 @@ One-time setup in the Netlify dashboard:
 3. Deploy. The database is created and the tables and starting people, clients and projects are loaded automatically.
 
 Who gets in: a person must sign in with Google **and** their email must be an active person on the Team screen.
-Anyone else sees "not on the team". Hours and rates are never stored in this repository: import the Clockify CSV on
+Anyone else sees "not on the team". A Netlify Identity password account also counts, but only for an address that
+person has confirmed by email, and only while Identity's email confirmation stays switched on. Hours and rates are never stored in this repository: import the Clockify CSV on
 the Import screen and enter rates on the Team screen after the first deploy.
 
 ## Working on it locally

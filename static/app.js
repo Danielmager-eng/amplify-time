@@ -721,13 +721,44 @@ async function signIn(why = {}) {
   managerId = ''; savedId = ''; auditWho = ''; Object.assign(saveForm, { name: '', shared: false }); Object.assign(upload, { csv: '', result: null });
   $('nav').replaceChildren(); $('who').replaceChildren();
   if (hosted()) {
-    const stranger = why.code === 'not_member'; // signed in with Google, but not on the Team screen
+    const stranger = why.code === 'not_member'; // signed in, but not on the Team screen
+    if (stranger) {
+      $('main').replaceChildren(card(el('div', { className: 'bar' }, el('strong', {}, why.error)),
+        el('div', { className: 'bar' }, button('Sign out and use another account', async () => { await window.auth.logout(); return signIn(); }))));
+      return;
+    }
+    const form = { email: '', word: '' };
+    const note = el('div', { className: 'bar' }, why.detail ? `Sign-in did not finish: ${why.detail}.` : '');
+    const need = both => {
+      form.email = form.email.trim();
+      if (!form.email || (both && !form.word)) throw new Error(both ? 'Enter your work email and a password.' : 'Enter your work email first.');
+    };
+    const enter = async () => { // signed in with Identity: now see whether the server lets this person in
+      const res = await fetch('/api/bootstrap');
+      if (!res.ok) return signIn({ ...await res.json().catch(() => ({})), detail: res.headers.get('X-Sign-In') || '' });
+      data = await res.json();
+      restoreView();
+      await render();
+    };
     $('main').replaceChildren(card(
-      el('div', { className: 'bar' }, el('strong', {}, stranger ? why.error : 'Sign in with your work Google account to use Amplify Time.')),
-      el('div', { className: 'bar' }, stranger
-        ? button('Sign out and use another account', async () => { await window.auth.logout(); return signIn(); })
-        : button('Sign in with Google', () => window.auth.login(), 'primary')),
-      why.detail ? el('div', { className: 'bar' }, `Sign-in did not finish: ${why.detail}.`) : null));
+      el('div', { className: 'bar' }, el('strong', {}, 'Sign in with your work Google account to use Amplify Time.')),
+      el('div', { className: 'bar' }, button('Sign in with Google', () => window.auth.login(), 'primary')),
+      el('div', { className: 'bar' }, 'Or use your work email and a password:'),
+      el('div', { className: 'bar' },
+        input('', v => form.email = v, { type: 'email', placeholder: 'Work email', autocomplete: 'username' }),
+        input('', v => form.word = v, { type: 'password', placeholder: 'Password', autocomplete: 'current-password' }),
+        button('Sign in', async () => { need(true); await window.auth.password(form.email, form.word); await enter(); }),
+        button('Create account', async () => {
+          need(true);
+          if (await window.auth.create(form.email, form.word)) return enter();
+          note.textContent = `Check ${form.email} for a confirmation email and click the link in it to finish.`;
+        }),
+        button('Forgot password', async () => {
+          need(false);
+          await window.auth.forgot(form.email);
+          note.textContent = `If ${form.email} has an account, a link to set a new password is on its way.`;
+        })),
+      note));
     return;
   }
   const users = await (await fetch('/api/test-users')).json();
@@ -740,6 +771,22 @@ async function signIn(why = {}) {
     })))));
 }
 
+// Waits here until the person, already signed in by the link in a "forgot password" email, has saved a new password.
+function newPassword() {
+  return new Promise(done => {
+    let word = '';
+    $('main').replaceChildren(card(
+      el('div', { className: 'bar' }, el('strong', {}, 'Choose a new password.')),
+      el('div', { className: 'bar' },
+        input('', v => word = v, { type: 'password', placeholder: 'New password', autocomplete: 'new-password' }),
+        button('Save password', async () => {
+          if (!word) throw new Error('Enter a new password.');
+          await window.auth.setPassword(word);
+          done();
+        }, 'primary'))));
+  });
+}
+
 setInterval(() => {
   const clock = $('clock');
   if (clock) clock.textContent = duration(Math.max(0, Date.now() / 1000 - clock.dataset.start));
@@ -749,6 +796,7 @@ setInterval(() => {
 guard(async () => {
   const came = location.hash.length > 1; // just back from Google
   const trouble = hosted() ? await window.auth.ready() : ''; // finishes a sign-in that has just come back from Google
+  if (hosted() && window.auth.newPassword) await newPassword(); // came from a "forgot password" email
   const res = await fetch('/api/bootstrap');
   if (!res.ok) {
     const why = await res.json().catch(() => ({}));
