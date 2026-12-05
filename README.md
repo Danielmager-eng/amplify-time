@@ -32,10 +32,16 @@ the Import screen and enter rates on the Team screen after the first deploy.
 
 For the time the team uses both. On the Clockify screen an admin can bring in new Clockify entries and, if they choose,
 send new entries made here to Clockify. New Clockify entries also come in every hour. Entries are matched by person,
-start and end time and remember their Clockify id, so nothing is copied twice. Edits and deletions are not carried
-across. The code is in `src/clockify.mts`.
+start and end time and remember their unique Clockify id, so nothing is copied twice. For now Clockify is the master:
+its edits and deletions are repeated here so the two match one for one. The code is in `src/clockify.mts`.
 
 To connect: generate an API key in Clockify as a workspace admin and paste it in on the Clockify screen.
+
+## Notifications (Netlify build only)
+
+On the Notifications screen an admin pastes a Slack incoming-webhook address and a Resend API key, then chooses which
+notices go to Slack, email or both, and when: reminders to log and to submit time, week approved or rejected, retainer
+alerts at chosen percentages, and timers left running. They are checked every hour. The code is in `src/notify.mts`.
 
 ## HubSpot Services (Netlify build only)
 
@@ -57,6 +63,6 @@ to the browser. The environment variables `CLOCKIFY_API_KEY`, `CLOCKIFY_WORKSPAC
 - `py server.py` (http://localhost:8765) still runs the original Python build with its own `time.db`.
 
 ## Not built yet
-- Approval, reminder and budget-alert emails; scheduled reports
+- Scheduled reports
 - Renaming or removing tasks and groups
 - Calendar view

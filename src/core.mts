@@ -4,6 +4,7 @@ import { strToU8, zipSync } from "fflate";
 import pg from "pg";
 import * as clock from "./clockify.mts";
 import * as hub from "./hubspot.mts";
+import * as notify from "./notify.mts";
 
 pg.types.setTypeParser(20, Number); // bigint columns (clock times) come back as numbers
 
@@ -64,7 +65,7 @@ function validDay(day: any): string {
   if (typeof day !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(day) || Number.isNaN(Date.parse(`${day}T00:00:00Z`))) throw bad();
   return day;
 }
-function addDays(day: string, n: number) {
+export function addDays(day: string, n: number) {
   const d = new Date(`${day}T00:00:00Z`);
   d.setUTCDate(d.getUTCDate() + n);
   return isoDay(d);
@@ -411,6 +412,7 @@ async function changeWeek(db: Db, user: any, body: any) {
   }
   await setWeek(db, target, week, next, user.id);
   await log(db, user, `Week of ${week}: ${action} (now ${next})`, target);
+  if (next === "approved" || next === "rejected") await notify.weekDecided(db, target, week, next, user);
   return { status: next };
 }
 async function setWeek(db: Db, userId: number, week: string, status: string, by: number) {
@@ -716,7 +718,8 @@ async function bootstrap(db: Db, user: any) {
       .map((r) => ({ ...r, settings: JSON.parse(r.settings), mine: r.user_id === user.id })),
     groups: [],
     clockify: true, // these two screens exist in this build; each one says whether it is connected
-    hubspot: true, // whether the HubSpot key is set; the screen itself is for admins
+    hubspot: true,
+    notify: true, // whether the HubSpot key is set; the screen itself is for admins
   };
   let tracked = managed; // projects whose total hours this person may see
   if (isAdmin(user)) {
@@ -843,9 +846,19 @@ async function api(db: Db, user: any, method: string, parts: string[], q: any, b
     if (route === "PUT clockify") return clock.setPush(db, body.push);
     if (route === "POST clockify") {
       const r = await clock.sync(db, body.days, !!body.push);
-      await log(db, user, `Clockify sync: ${r.pulled} brought in, ${r.matched} matched, ${r.sent} sent`);
+      await log(db, user, `Clockify sync: ${r.pulled} brought in, ${r.matched} matched, ${r.updated} updated, ${r.removed} removed, ${r.sent} sent`);
       return r;
     }
+  }
+  if (name === "notify") { // Slack and email notifications; see notify.mts
+    needAdmin(user);
+    if (route === "GET notify") return notify.status(db);
+    if (route === "PUT notify") {
+      await notify.save(db, body);
+      await log(db, user, "Changed notification settings");
+      return {};
+    }
+    if (route === "POST notify") return body.run ? notify.run(db) : notify.test(db, user);
   }
   if (name === "hubspot") { // hours go out to HubSpot Service records; see hubspot.mts
     needAdmin(user);

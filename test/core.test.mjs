@@ -360,6 +360,10 @@ test("Clockify sync brings entries in once, matches imported ones, and sends new
       if (path === "/workspaces") return Response.json([{ id: "w1", name: "AmplifyOps" }]);
       if (path.startsWith("/workspaces/w1/users")) return Response.json([{ id: "u-ruth", email: emails[RUTH].toUpperCase(), settings: { timeZone: "America/New_York" } }, { id: "u-x", email: "stranger@x.io" }]);
       if (path.startsWith("/workspaces/w1/user/u-ruth/time-entries") && init.method === "GET") return Response.json([...theirs, ...created]);
+      if (path.startsWith("/workspaces/w1/time-entries/")) { // one entry by its id
+        const one = [...theirs, ...created].find((t) => path.startsWith(`/workspaces/w1/time-entries/${t.id}`));
+        return one ? Response.json({ ...one, userId: "u-ruth" }) : Response.json({ message: "gone" }, { status: 404 });
+      }
       if (path.startsWith("/workspaces/w1/projects")) return Response.json([{ id: "p9", name: "brand new project" }]);
       if (path.startsWith("/workspaces/w1/tags")) return Response.json([{ id: "t9", name: "Fresh tag" }]);
       if (path === "/workspaces/w1/user/u-ruth/time-entries" && init.method === "POST") {
@@ -393,7 +397,21 @@ test("Clockify sync brings entries in once, matches imported ones, and sends new
     [code, r] = await call(AVI, "POST", "clockify", { days: 7, push: true });
     assert.deepEqual([r.pulled, r.sent, created.length], [0, 0, 1]);
     assert.equal((await call(RUTH, "GET", "entries"))[1].length, 4);
-    // an approved week here is left alone
+    // Clockify is the master: an edit there is repeated here, and so is a deletion
+    theirs[0].description = "edited in clockify";
+    theirs[0].timeInterval.end = iso(t0 + 2400);
+    theirs[0].tags = [];
+    [code, r] = await call(AVI, "POST", "clockify", { days: 7 });
+    assert.deepEqual([r.pulled, r.updated, r.removed], [0, 1, 0]);
+    let edited = (await call(RUTH, "GET", "entries"))[1].find((e) => e.description === "edited in clockify");
+    assert.deepEqual([edited.seconds, edited.tags.length], [2400, 0]);
+    assert.deepEqual((await call(AVI, "POST", "clockify", { days: 7 }))[1].updated, 0); // already in line
+    theirs.shift(); // deleted in Clockify
+    [code, r] = await call(AVI, "POST", "clockify", { days: 7 });
+    assert.deepEqual([r.updated, r.removed], [0, 1]);
+    const left = (await call(RUTH, "GET", "entries"))[1];
+    assert.deepEqual([left.length, left.some((e) => e.description === "edited in clockify")], [3, false]);
+    assert.equal((await call(AVI, "POST", "clockify", { days: 7 }))[1].removed, 0);
     assert.equal(await status(AVI, "PUT", "clockify", { push: true }), 200);
     assert.equal((await call(AVI, "GET", "clockify"))[1].push, true);
   } finally {
@@ -435,5 +453,74 @@ test("API keys pasted into the app are checked, stored, and never sent back", as
     assert.equal((await call(AVI, "GET", "hubspot"))[1].connected, false);
   } finally {
     [clockify.fetch, hubspot.fetch] = real;
+  }
+});
+
+test("notifications go where the settings say, once, and never leak the keys", async () => {
+  const { outbox, run } = await import("../src/notify.mts");
+  const { Db } = await import("../src/core.mts");
+  const real = outbox.fetch;
+  const slack = [], mail = [];
+  const db = new Db(pool);
+  try {
+    outbox.fetch = async (url, init) => {
+      const body = JSON.parse(init.body);
+      if (url === "https://hooks.slack.com/services/T0/B0/abcd") slack.push(body.text);
+      else if (url === "https://api.resend.com/emails" && init.headers.Authorization === "Bearer re_test_9999") mail.push(body);
+      else return new Response("no", { status: 401 });
+      return Response.json({});
+    };
+    assert.equal(await status(RUTH, "GET", "notify"), 403);
+    assert.equal(await status(AVI, "POST", "notify", {}), 400); // nothing set up yet
+    assert.equal(await status(AVI, "PUT", "notify", { slack: "https://evil.example/x" }), 400);
+    assert.equal(await status(AVI, "PUT", "notify", { slack: "https://hooks.slack.com/services/T0/B0/abcd", resend: "re_test_9999" }), 200);
+    const kinds = { log: { slack: true, email: true, day: 5, hour: 15, hours: 30 }, submit: { slack: true, email: false, day: 1, hour: 9 },
+      decided: { slack: false, email: true }, retainer: { slack: true, email: false, levels: "100, 50,abc" }, timer: { slack: true, email: true, hours: 10 } };
+    assert.equal(await status(AVI, "PUT", "notify", { config: { zone: "Mars/Nowhere", from: "t@x.io", kinds } }), 400);
+    assert.equal(await status(AVI, "PUT", "notify", { config: { zone: "UTC", from: "Amplify Time <time@amplifyops.io>", kinds } }), 200);
+    const seen = (await call(AVI, "GET", "notify"))[1];
+    assert.deepEqual([seen.slack, seen.slack_hint, seen.resend_hint, seen.config.kinds.retainer.levels], [true, "abcd", "9999", "50,100"]);
+    assert.ok(!JSON.stringify(seen).includes("re_test") && !JSON.stringify(seen).includes("hooks.slack"));
+    // test message: Slack and one email to the admin who asked
+    assert.deepEqual((await call(AVI, "POST", "notify", {}))[1].problems, []);
+    assert.deepEqual([slack.length, mail.length, mail[0].to[0], mail[0].from], [1, 1, emails[AVI], "Amplify Time <time@amplifyops.io>"]);
+    // approve a week: only that person is emailed
+    const body = entry(8);
+    await call(RUTH, "POST", "entries", body);
+    const week = weekOf(localDay(body.start, 0));
+    await call(RUTH, "POST", "weeks", { week, action: "submit" });
+    await call(AVI, "POST", "weeks", { week, action: "approve", user_id: ids[RUTH] });
+    assert.deepEqual([mail.length, mail[1].to[0], slack.length], [2, emails[RUTH], 1]);
+    assert.match(mail[1].subject, /approved/);
+    // Friday 16:00 UTC: everyone under 30 hours gets one email, Slack gets one list; an hour later nothing more
+    const friday = Date.UTC(2031, 0, 3, 16);
+    let r = await run(db, friday);
+    const active = (await pool.query("select count(*)::int n from users where active=1")).rows[0].n;
+    assert.equal(r.sent.log, active);
+    assert.deepEqual([mail.length, slack.length], [2 + active, 2]);
+    r = await run(db, friday + 3600e3);
+    assert.deepEqual([r.sent.log, mail.length, slack.length], [undefined, 2 + active, 2]);
+    // a retainer passing 50% alerts Slack once
+    await pool.query("update projects set estimate_hours=1, estimate_monthly=1 where id=$1", [project]);
+    const now = Date.now();
+    await call(RUTH, "POST", "entries", entry(0, { start: Math.floor(now / 1000) - 2400, end: Math.floor(now / 1000) - 300 })); // 35 minutes
+    r = await run(db, now);
+    assert.equal(r.sent.retainer, 1);
+    assert.match(slack.at(-1), /58% of its retainer/);
+    assert.equal((await run(db, now)).sent.retainer, undefined);
+    // a timer left running for 11 hours
+    await call(JAMES, "POST", "entries", { ...entry(), start: Math.floor(now / 1000) - 11 * 3600, end: null });
+    r = await run(db, now);
+    assert.equal(r.sent.timer, 1);
+    assert.equal(mail.at(-1).to[0], emails[JAMES]);
+    assert.equal((await run(db, now)).sent.timer, undefined);
+    // a broken Slack address is reported, and approving a week still works
+    outbox.fetch = async () => new Response("gone", { status: 404 });
+    assert.match((await call(AVI, "POST", "notify", {}))[1].problems.join(" "), /Slack refused \(404\)/);
+    assert.equal(await status(AVI, "POST", "weeks", { week, action: "reject", user_id: ids[RUTH] }), 200);
+    const all = JSON.stringify((await call(RUTH, "GET", "bootstrap"))[1]) + JSON.stringify((await call(AVI, "GET", "audit"))[1]);
+    assert.ok(!all.includes("re_test") && !all.includes("hooks.slack"));
+  } finally {
+    outbox.fetch = real;
   }
 });

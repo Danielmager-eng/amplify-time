@@ -748,6 +748,69 @@ async function audit() {
       : el('div', { className: 'row muted' }, 'Nothing recorded yet.'))];
 }
 
+// Which notifications go out, where (Slack, email or both) and when. Only in the hosted build.
+let notifyForm = null;
+async function notifyScreen() {
+  const n = await api('GET', 'notify');
+  if (!notifyForm) notifyForm = structuredClone(n.config);
+  const f = notifyForm, k = f.kinds;
+  const secret = (label, set, hint, field, placeholder, help) => {
+    let value = '';
+    const send = v => async () => {
+      if (v === null && !value.trim()) throw new Error('Paste it in first.');
+      await api('PUT', 'notify', { [field]: v === null ? value.trim() : '' });
+      await render();
+      say(v === null ? `${label} saved.` : `${label} removed.`, true);
+    };
+    return enterKey(el('div', { className: 'bar' }, el('b', { style: 'min-width:60px' }, label),
+      set ? el('span', { className: 'pill' }, `Set, ending in ${hint}`) : el('span', { className: 'pill off' }, 'Not set'),
+      input('', v => value = v, { type: 'password', placeholder, autocomplete: 'off', className: 'grow' }),
+      button(set ? 'Replace' : 'Save', send(null), 'primary'), set ? button('Remove', send(''), 'link') : null,
+      el('span', { className: 'muted small', style: 'flex-basis:100%' }, help)));
+  };
+  const days = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'].map((d, i) => [i, d]);
+  const hoursOfDay = [...Array(24).keys()].map(h => [h, `${h % 12 || 12}${h < 12 ? 'am' : 'pm'}`]);
+  const num = (o, key, width = 70) => input(o[key], v => o[key] = v, { type: 'number', min: 1, style: `width:${width}px` });
+  const pick = (o, key, options) => select(options, o[key], v => { o[key] = +v; });
+  const row = (o, title, ...settings) => el('div', { className: 'row' },
+    el('span', { className: 'grow' }, el('b', {}, title), ' ', el('span', { className: 'muted' }, ...settings)),
+    check('Slack', o.slack, v => { o.slack = v; }), check('Email', o.email, v => { o.email = v; }));
+  const when = at => { const d = new Date(at * 1000); return `${iso(d)} ${clock12(d)}`; };
+  return [card(el('div', { className: 'bar head' }, 'Where notifications are sent'),
+      secret('Slack', n.slack, n.slack_hint, 'slack', 'https://hooks.slack.com/services/…',
+        'In Slack: Apps, then Incoming Webhooks, then add one for the channel that should get these messages, and paste its address here.'),
+      secret('Email', n.resend, n.resend_hint, 'resend', 'Resend API key (starts with re_)',
+        'At resend.com: add and verify your domain, create an API key with sending access, and paste it here.'),
+      el('div', { className: 'bar' }, 'Emails come from',
+        input(f.from, v => f.from = v, { placeholder: 'Amplify Time <time@amplifyops.io>', style: 'min-width:280px' }),
+        'Times below are in', input(f.zone, v => f.zone = v, { placeholder: 'America/New_York', style: 'width:190px' }),
+        button('Send a test to me', async () => {
+          const r = await api('POST', 'notify', {});
+          say(r.problems.length ? r.problems.join(' ') : `Test sent${r.slack ? ' to Slack' : ''}${r.slack && r.email ? ' and' : ''}${r.email ? ` to ${data.me.email}` : ''}.`, !r.problems.length);
+        }))),
+    card(el('div', { className: 'bar head' }, el('span', {}, 'What gets sent'), el('span', {}, 'Tick where each one goes')),
+      row(k.log, 'Reminder to log time.', 'Every ', pick(k.log, 'day', days), ' at ', pick(k.log, 'hour', hoursOfDay),
+        ', to anyone under ', num(k.log, 'hours'), ' hours that week.'),
+      row(k.submit, 'Reminder to submit last week.', 'Every ', pick(k.submit, 'day', days), ' at ', pick(k.submit, 'hour', hoursOfDay),
+        ', to anyone whose last week has time but was not submitted.'),
+      row(k.decided, 'Week approved or rejected.', 'Sent to that person straight away.'),
+      row(k.retainer, 'Retainer alert.', 'When a monthly retainer passes ', input(k.retainer.levels, v => k.retainer.levels = v, { style: 'width:110px' }),
+        ' percent of its hours. Sent to admins.'),
+      row(k.timer, 'Timer left running.', 'When a timer has run for ', num(k.timer, 'hours'), ' hours. Sent to that person.'),
+      el('div', { className: 'bar' }, button('Save settings', async () => {
+        await api('PUT', 'notify', { config: f });
+        notifyForm = null;
+        await render();
+        say('Notification settings saved.', true);
+      }, 'primary'), button('Check now', async () => {
+        const r = await api('POST', 'notify', { run: true });
+        const count = Object.values(r.sent).reduce((a, b) => a + b, 0);
+        say(r.problems.length ? r.problems.join(' ') : count ? `Sent ${count}.` : 'Nothing was due.', !r.problems.length);
+      }), el('span', { className: 'muted' }, 'Checked automatically every hour. Slack messages go to the one channel the webhook belongs to; emails go to each person.')),
+      n.last ? el('div', { className: 'note' }, `Last sent ${when(n.last.at)}: ${Object.entries(n.last.sent).map(([kind, c]) => `${c} ${kind}`).join(', ') || 'nothing'}.`,
+        n.last.problems.map(p => el('div', { className: 'warn' }, p))) : null)];
+}
+
 // Where an admin pastes an API key. The key goes to the server and is never shown again, only its last four characters.
 function keyBox(c, name, path, steps) {
   let key = '';
@@ -786,7 +849,7 @@ async function clockifyScreen() {
     if (push && !confirm('This creates time entries in Clockify for everything made here that Clockify does not have yet. Continue?')) return;
     const r = await api('POST', 'clockify', { days: syncDays, push });
     await refresh();
-    say(r.error ? `Stopped early: ${r.error}` : `Brought in ${r.pulled}, matched ${r.matched}, sent ${r.sent}.`, !r.error);
+    say(r.error ? `Stopped early: ${r.error}` : `Brought in ${r.pulled}, matched ${r.matched}, updated ${r.updated}, removed ${r.removed}, sent ${r.sent}.`, !r.error);
   };
   const l = c.last;
   return [card(
@@ -794,17 +857,18 @@ async function clockifyScreen() {
       el('span', { className: 'muted' }, `${c.linked} entries here are matched to Clockify.`)),
     el('div', { className: 'bar' }, 'Look back',
       select([['7', '7 days'], ['45', '45 days'], ['120', '120 days'], ['400', 'A year']], syncDays, v => { syncDays = v; }),
-      button('Bring in new Clockify entries', run(false), 'primary'),
+      button('Match Clockify now', run(false), 'primary'),
       button(l?.waiting ? `Also send ${l.waiting} entries to Clockify` : 'Also send new entries to Clockify', run(true))),
     el('div', { className: 'bar' }, check('Every hour, also send new entries made here to Clockify', c.push, async v => {
       await api('PUT', 'clockify', { push: v });
       await refresh();
     })),
     el('div', { className: 'note' },
-      l ? el('div', {}, `Last sync ${when(l.at)} (${l.days} days back): ${l.pulled} brought in, ${l.matched} matched to entries already here, ${l.sent} sent to Clockify, ${l.waiting} here not in Clockify.`) : el('div', {}, 'No sync yet. Start with “Bring in new Clockify entries”: it changes nothing in Clockify.'),
+      l ? el('div', {}, `Last sync ${when(l.at)} (${l.days} days back): ${l.pulled} brought in, ${l.matched} matched to entries already here, ${l.updated ?? 0} updated, ${l.removed ?? 0} removed, ${l.sent} sent to Clockify, ${l.waiting} here not in Clockify.`) : el('div', {}, 'No sync yet. Start with “Match Clockify now”: it changes nothing in Clockify.'),
       l?.error ? el('div', { className: 'warn' }, `Stopped early: ${l.error}`) : null,
       l ? Object.entries(l.skipped).map(([why, n]) => el('div', {}, `Skipped ${n}: ${why}`)) : null,
-      el('div', {}, 'New Clockify entries are brought in every hour automatically. Entries are matched by person, start and end time, so nothing is copied twice. Edits and deletions are not carried across: change those in both places. At most 40 entries are sent to Clockify per run.'))), box];
+      el('div', {}, 'For now Clockify is the master. Every hour, entries from the last 60 days are made to match it one for one: new ones are brought in, edited ones are updated here, and ones deleted in Clockify are removed here, including in approved weeks. Each entry is tracked by its unique Clockify id, so nothing is copied twice.'),
+      el('div', {}, 'A change made here to an entry that came from Clockify is overwritten at the next sync, so make edits in Clockify. Entries made only here are left alone, and go to Clockify only if you send them (at most 40 per run).'))), box];
 }
 
 // Links projects to HubSpot Service records and sends each project's hours there. Only in the hosted build.
@@ -841,6 +905,7 @@ const screens = { tracker: ['Time tracker', tracker], dashboard: ['Dashboard', d
   approvals: ['Approvals', approvals, () => isAdmin() || data.team.length], projects: ['Projects', projects],
   team: ['Team', team, isAdmin], lists: ['Clients & tags', lists, isAdmin], importer: ['Import', importer, isAdmin],
   clockify: ['Clockify', clockifyScreen, () => isAdmin() && data.clockify !== undefined],
+  notify: ['Notifications', notifyScreen, () => isAdmin() && data.notify !== undefined],
   hubspot: ['HubSpot', hubspotScreen, () => isAdmin() && data.hubspot !== undefined],
   audit: ['Audit log', audit, isAdmin] };
 
@@ -848,7 +913,7 @@ let drawing = 0;
 async function render() {
   const turn = ++drawing;
   $('nav').replaceChildren(...Object.entries(screens).filter(([, s]) => !s[2] || s[2]()).map(([key, s]) =>
-    button(s[0], () => { view = key; editing = null; projectForm = null; return render(); }, key === view ? 'on' : '')));
+    button(s[0], () => { view = key; editing = null; projectForm = null; notifyForm = null; return render(); }, key === view ? 'on' : '')));
   $('who').replaceChildren(`${data.me.name} (${data.me.role}) `, button(hosted() ? 'Sign out' : 'Switch user', async () => {
     if (hosted()) await window.auth.logout(); else await api('POST', 'logout', {});
     await signIn();
