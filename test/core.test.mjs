@@ -400,3 +400,40 @@ test("Clockify sync brings entries in once, matches imported ones, and sends new
     Object.assign(clockify, real);
   }
 });
+
+test("API keys pasted into the app are checked, stored, and never sent back", async () => {
+  const { clockify } = await import("../src/clockify.mts");
+  const { hubspot } = await import("../src/hubspot.mts");
+  const real = [clockify.fetch, hubspot.fetch];
+  try {
+    clockify.fetch = async (url, init) => init.headers["X-Api-Key"] === "good-clockify-key-1234"
+      ? Response.json([{ id: "aa11", name: "One" }, { id: "bb22", name: "Two" }]) : Response.json({ message: "no" }, { status: 401 });
+    hubspot.fetch = async (url, init) => init.headers.Authorization === "Bearer good-hubspot-token-9876"
+      ? Response.json({ results: [] }) : Response.json({ message: "no" }, { status: 401 });
+    assert.equal(await status(RUTH, "PUT", "clockify", { key: "good-clockify-key-1234" }), 403); // members cannot
+    assert.equal(await status(AVI, "PUT", "clockify", { key: "wrong" }), 502); // refused by Clockify: not saved
+    assert.equal((await call(AVI, "GET", "clockify"))[1].connected, false);
+    assert.equal(await status(AVI, "PUT", "clockify", { key: "has a space" }), 400);
+    assert.equal(await status(AVI, "PUT", "clockify", { key: " good-clockify-key-1234 " }), 200);
+    let seen = (await call(AVI, "GET", "clockify"))[1];
+    assert.deepEqual([seen.connected, seen.hint, seen.from_app, seen.workspaces.length, seen.workspace], [true, "1234", true, 2, ""]);
+    assert.ok(!JSON.stringify(seen).includes("good-clockify"));
+    assert.equal(await status(AVI, "POST", "clockify", {}), 400); // two workspaces: has to choose first
+    assert.equal(await status(AVI, "PUT", "clockify", { workspace: "bb22" }), 200);
+    assert.equal((await call(AVI, "GET", "clockify"))[1].workspace, "bb22");
+    assert.equal(await status(AVI, "PUT", "hubspot", { key: "nope" }), 502);
+    assert.equal(await status(AVI, "PUT", "hubspot", { key: "good-hubspot-token-9876" }), 200);
+    seen = (await call(AVI, "GET", "hubspot"))[1];
+    assert.deepEqual([seen.connected, seen.hint, seen.from_app], [true, "9876", true]);
+    for (const who of [AVI, RUTH]) { // nobody's start-up data or log carries a key
+      const all = JSON.stringify((await call(who, "GET", "bootstrap"))[1]) + JSON.stringify((await call(AVI, "GET", "audit"))[1]);
+      assert.ok(!all.includes("good-clockify") && !all.includes("good-hubspot"));
+    }
+    assert.equal(await status(AVI, "PUT", "clockify", { key: "" }), 200); // disconnect
+    assert.equal((await call(AVI, "GET", "clockify"))[1].connected, false);
+    assert.equal(await status(AVI, "PUT", "hubspot", { key: "" }), 200);
+    assert.equal((await call(AVI, "GET", "hubspot"))[1].connected, false);
+  } finally {
+    [clockify.fetch, hubspot.fetch] = real;
+  }
+});

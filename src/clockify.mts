@@ -2,14 +2,16 @@
 //   Pull: new finished entries in Clockify are copied here.
 //   Push: new finished entries made here are copied to Clockify (only when an admin switches that on).
 // Each entry remembers its Clockify id, so nothing is ever copied twice. Edits and deletions are not carried across.
-// The key lives in the CLOCKIFY_API_KEY environment variable on Netlify and never reaches the browser.
+// The key is pasted in on the Clockify screen and kept in the database (or set as CLOCKIFY_API_KEY on Netlify).
+// It is never sent back to the browser: the screen only learns its last four characters.
 import { bulk, Fail, localDay, weekOf, type Db } from "./core.mts";
 
 const PUSH_LIMIT = 40; // per run, so one run always finishes in time; the next run sends the rest
 // Tests swap these for a pretend Clockify.
+let saved = { key: "", workspace: "" }; // read from the database at the start of each request that needs it
 export const clockify = {
-  key: () => process.env.CLOCKIFY_API_KEY || "",
-  workspace: () => process.env.CLOCKIFY_WORKSPACE_ID || "",
+  key: () => saved.key || process.env.CLOCKIFY_API_KEY || "",
+  workspace: () => saved.workspace || process.env.CLOCKIFY_WORKSPACE_ID || "",
   fetch: (url: string, init: RequestInit) => fetch(url, init),
 };
 
@@ -27,7 +29,7 @@ async function call(method: string, path: string, body?: any): Promise<any> {
   }
   if (res.ok) return res.json();
   const said = String((await res.json().catch(() => ({})))?.message ?? "").slice(0, 300);
-  if (res.status === 401) throw new Fail(502, "Clockify did not accept the key. Check CLOCKIFY_API_KEY in Netlify.");
+  if (res.status === 401) throw new Fail(502, "Clockify did not accept the key. Check it and paste it in again.");
   if (res.status === 403) throw new Fail(502, `The Clockify key is not allowed to do this. It must belong to a workspace admin. ${said}`);
   throw new Fail(502, `Clockify refused (${res.status}): ${said}`);
 }
@@ -45,7 +47,7 @@ async function workspaceId(): Promise<string> {
   const all = await call("GET", "/workspaces");
   if (all.length === 1) return all[0].id;
   throw new Fail(400, all.length ? `This Clockify key can see ${all.length} workspaces (${all.map((w: any) => w.name).join(", ").slice(0, 200)}). `
-    + "Add CLOCKIFY_WORKSPACE_ID in Netlify to say which one." : "This Clockify key cannot see any workspace.");
+    + "Choose one on the Clockify screen." : "This Clockify key cannot see any workspace.");
 }
 // Minutes east of UTC in a named timezone at that moment (0 when the zone is unknown).
 function offsetAt(zone: string, ms: number): number {
@@ -62,11 +64,50 @@ const setting = async (db: Db, key: string) => (await db.one("select value from 
 const save = (db: Db, key: string, value: string) =>
   db.run("insert into settings(key,value) values(?,?) on conflict(key) do update set value=excluded.value", key, value);
 
+export async function load(db: Db) {
+  saved = { key: (await setting(db, "clockify_key")) ?? "", workspace: (await setting(db, "clockify_workspace")) ?? "" };
+}
+/** Saves the key an admin pasted in, after checking Clockify accepts it. An empty key disconnects. */
+export async function saveKey(db: Db, key: any, workspace: any) {
+  const before = saved;
+  if (key !== undefined) {
+    key = String(key ?? "").trim();
+    if (key.length > 200 || /\s/.test(key)) throw new Fail(400, "That does not look like a Clockify API key.");
+    saved = { key, workspace: "" };
+    try {
+      if (key) await call("GET", "/workspaces"); // refuses a wrong key before it is saved
+    } catch (e) {
+      saved = before;
+      throw e;
+    }
+    await save(db, "clockify_key", key);
+    await save(db, "clockify_workspace", "");
+  }
+  if (workspace !== undefined) {
+    workspace = String(workspace ?? "").trim();
+    if (!/^[0-9a-f]{0,40}$/i.test(workspace)) throw new Fail(400, "That is not a Clockify workspace.");
+    saved = { ...saved, workspace };
+    await save(db, "clockify_workspace", workspace);
+  }
+  return {};
+}
+
 /** What the Clockify screen shows. */
 export async function status(db: Db) {
+  await load(db);
   const last = await setting(db, "clockify_sync");
-  return { connected: !!clockify.key(), push: (await setting(db, "clockify_push")) === "on", last: last ? JSON.parse(last) : null,
+  const out: any = { connected: !!clockify.key(), hint: clockify.key().slice(-4), from_app: !!saved.key,
+    push: (await setting(db, "clockify_push")) === "on", last: last ? JSON.parse(last) : null, workspaces: [], workspace: clockify.workspace(), error: "",
     linked: (await db.one("select count(*)::int n from entries where clockify_id is not null")).n };
+  if (out.connected) {
+    try {
+      out.workspaces = (await call("GET", "/workspaces")).map((w: any) => ({ id: w.id, name: w.name }));
+    } catch (e: any) {
+      if (!(e instanceof Fail)) throw e;
+      out.error = e.message;
+    }
+  }
+  return out;
 }
 export async function setPush(db: Db, on: any) {
   await save(db, "clockify_push", on ? "on" : "off");
@@ -75,6 +116,7 @@ export async function setPush(db: Db, on: any) {
 
 /** One sync. `days` back from today; `push` also sends new entries made here to Clockify. `by` is the admin id for notes. */
 export async function sync(db: Db, days: number, push: boolean) {
+  await load(db);
   if (!clockify.key()) throw new Fail(400, "Clockify is not connected yet.");
   days = Math.min(Math.max(Math.floor(Number(days)) || 45, 1), 400);
   const ws = await workspaceId();

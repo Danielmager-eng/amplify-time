@@ -1,6 +1,7 @@
 // Sends tracked hours to HubSpot Service records. A project is linked to one Service on the HubSpot screen;
 // each sync writes that project's hours onto the Service. Nothing is read back into time entries.
-// The key lives in the HUBSPOT_TOKEN environment variable on Netlify and never reaches the browser.
+// The key is pasted in on the HubSpot screen and kept in the database (or set as HUBSPOT_TOKEN on Netlify).
+// It is never sent back to the browser: the screen only learns its last four characters.
 import { Fail, type Db } from "./core.mts";
 
 const SERVICES = "0-162"; // HubSpot's own id for the Services object
@@ -11,8 +12,9 @@ export const FIELDS: [string, string, string][] = [
   ["amplify_hours_synced", "Amplify Time: last updated", "datetime"],
 ];
 // Tests swap these for a pretend HubSpot.
+let saved = ""; // read from the database at the start of each request that needs it
 export const hubspot = {
-  token: () => process.env.HUBSPOT_TOKEN || "",
+  token: () => saved || process.env.HUBSPOT_TOKEN || "",
   fetch: (url: string, init: RequestInit) => fetch(url, init),
 };
 
@@ -30,7 +32,7 @@ async function call(method: string, path: string, body?: any): Promise<any> {
   }
   if (res.ok) return res.status === 204 ? {} : res.json();
   const said = String((await res.json().catch(() => ({})))?.message ?? "").slice(0, 300);
-  if (res.status === 401) throw new Fail(502, "HubSpot did not accept the key. Check HUBSPOT_TOKEN in Netlify.");
+  if (res.status === 401) throw new Fail(502, "HubSpot did not accept the key. Check it and paste it in again.");
   if (res.status === 403) throw new Fail(502, `The HubSpot key is missing a permission (scope). HubSpot said: ${said}`);
   throw new Fail(502, `HubSpot refused (${res.status}): ${said}`);
 }
@@ -47,10 +49,30 @@ export async function listServices(): Promise<{ id: string; name: string }[]> {
   return found.sort((a, b) => a.name.localeCompare(b.name));
 }
 
+export async function load(db: Db) {
+  saved = (await db.one("select value from settings where key='hubspot_token'"))?.value ?? "";
+}
+/** Saves the key an admin pasted in, after checking HubSpot accepts it for Services. An empty key disconnects. */
+export async function saveKey(db: Db, key: any) {
+  key = String(key ?? "").trim();
+  if (key.length > 300 || /\s/.test(key)) throw new Fail(400, "That does not look like a HubSpot access token.");
+  const before = saved;
+  saved = key;
+  try {
+    if (key) await call("GET", `/crm/v3/objects/${SERVICES}?limit=1`); // refuses a wrong key before it is saved
+  } catch (e) {
+    saved = before;
+    throw e;
+  }
+  await db.run("insert into settings(key,value) values('hubspot_token',?) on conflict(key) do update set value=excluded.value", key);
+  return {};
+}
+
 /** What the HubSpot screen shows: whether a key is set, the Services to choose from, and the last sync. */
 export async function status(db: Db) {
+  await load(db);
   const last = (await db.one("select value from settings where key='hubspot_sync'"))?.value;
-  const out: any = { connected: !!hubspot.token(), last: last ? JSON.parse(last) : null, services: [], error: "" };
+  const out: any = { connected: !!hubspot.token(), hint: hubspot.token().slice(-4), from_app: !!saved, last: last ? JSON.parse(last) : null, services: [], error: "" };
   if (out.connected) {
     try {
       out.services = await listServices();
@@ -86,6 +108,7 @@ async function ensureFields() {
 
 /** Writes each linked project's hours onto its Service. Two projects on one Service are added together. */
 export async function sync(db: Db) {
+  await load(db);
   if (!hubspot.token()) throw new Fail(400, "HubSpot is not connected yet.");
   const month = `${new Date().toISOString().slice(0, 7)}-01`;
   const rows = await db.rows(

@@ -477,8 +477,33 @@ async function dashboard() {
   return [el('div', { className: 'stats' }, stat('Today', entries.filter(e => e.day === today)),
     stat('This week', entries.filter(e => e.day >= weekOf(today))), stat('This month', thisMonth),
     stat('Billable this month', thisMonth.filter(e => e.billable))),
+    retainerPace(thisMonth),
     weekByPerson(entries.filter(e => e.day >= weekOf(today))),
     breakdown('This month by project', 'project'), data.users.length > 1 ? breakdown('This month by person', 'user') : null];
+}
+// Monthly retainers: hours used against hours sold, and where the month will end at the current pace.
+// Clockify only shows the total; this says early whether a client is being over- or under-served.
+function retainerPace(thisMonth) {
+  const mine = data.projects.filter(p => p.active && p.estimate_hours && p.estimate_monthly && (isAdmin() || data.managed.includes(p.id)));
+  if (!mine.length) return null;
+  const now = new Date(), days = new Date(now.getFullYear(), now.getMonth() + 1, 0).getDate();
+  const gone = now.getDate() / days; // share of the month that has passed
+  const rows = mine.map(p => {
+    const used = sum(thisMonth.filter(e => e.project_id === p.id)) / 3600;
+    const ending = used / gone, sold = p.estimate_hours;
+    const [label, cls] = used > sold ? ['Over', 'pill over'] : ending > sold * 1.1 ? ['Running hot', 'pill hot']
+      : ending < sold * 0.7 ? ['Behind', 'pill off'] : ['On pace', 'pill'];
+    return { p, used, ending, sold, label, cls };
+  }).sort((a, b) => b.ending / b.sold - a.ending / a.sold);
+  return card(el('div', { className: 'bar head' }, el('span', {}, 'Retainers this month'),
+      el('span', {}, `${Math.round(gone * 100)}% of the month gone`)),
+    rows.map(r => el('div', { className: 'row' },
+      el('span', { className: 'grow' }, dot(r.p.color), r.p.name, el('span', { className: 'muted' }, ` - ${r.p.client}`)),
+      el('span', { className: r.cls }, r.label),
+      el('div', { className: 'progress', title: `${Math.round(r.used / r.sold * 100)}% used` },
+        el('div', { style: `width:${Math.min(100, r.used / r.sold * 100)}%;${r.used > r.sold ? 'background:#c62828' : ''}` })),
+      el('span', { className: 'time' }, `${r.used.toFixed(1)}h of ${r.sold}h`),
+      el('span', { className: 'muted small', style: 'min-width:150px;text-align:right' }, `heading for ${r.ending.toFixed(1)}h`))));
 }
 // For anyone who sees other people's time: who has logged what this week, with the people who have logged nothing on top.
 function weekByPerson(week) {
@@ -712,16 +737,38 @@ async function audit() {
       : el('div', { className: 'row muted' }, 'Nothing recorded yet.'))];
 }
 
+// Where an admin pastes an API key. The key goes to the server and is never shown again, only its last four characters.
+function keyBox(c, name, path, steps) {
+  let key = '';
+  const send = value => async () => {
+    if (value === null && !key.trim()) throw new Error('Paste the key first.');
+    if (value === '' && !confirm(`Disconnect ${name}? Syncing stops until a key is added again.`)) return;
+    await api('PUT', path, { key: value === null ? key.trim() : value });
+    await refresh();
+    say(value === '' ? `${name} disconnected.` : `${name} connected.`, true);
+  };
+  return card(el('div', { className: 'bar head' }, el('span', {}, `${name} connection`),
+      c.connected ? el('span', { className: 'pill' }, 'Connected') : el('span', { className: 'pill off' }, 'Not connected')),
+    c.connected ? el('div', { className: 'bar' }, `Using the key ending in ${c.hint}.`,
+      c.from_app ? button('Disconnect', send(''), 'link') : el('span', { className: 'muted' }, 'It is set in Netlify; paste one here to use a different key.')) : null,
+    c.connected ? null : el('div', { className: 'note' }, steps.map((t, i) => el('div', {}, `${i + 1}. ${t}`))),
+    enterKey(el('div', { className: 'bar' },
+      input('', v => key = v, { type: 'password', placeholder: c.connected ? 'Paste a new key to replace it' : 'Paste the key here', autocomplete: 'off', className: 'grow' }),
+      button(c.connected ? 'Replace key' : 'Connect', send(null), 'primary'))),
+    el('div', { className: 'note' }, 'The key is checked before it is saved, kept on the server, and never shown again. Only admins can change it.'),
+    c.error ? el('div', { className: 'bar warn' }, c.error) : null);
+}
+
 // Two-way sync with Clockify while the team uses both. Only in the hosted build.
 let syncDays = '45';
 async function clockifyScreen() {
   const c = await api('GET', 'clockify');
-  if (!c.connected) {
-    return [card(el('div', { className: 'bar head' }, 'Clockify is not connected yet'),
-      el('div', { className: 'note' },
-        el('div', {}, '1. In Clockify, signed in as a workspace admin, open Preferences, then Advanced, and generate an API key.'),
-        el('div', {}, '2. In Netlify, open Project configuration, then Environment variables, and add ', el('b', {}, 'CLOCKIFY_API_KEY'), ' with that key.'),
-        el('div', {}, '3. In Netlify, open Deploys and choose Trigger deploy. Then come back to this screen.')))];
+  const box = keyBox(c, 'Clockify', 'clockify', ['In Clockify, signed in as a workspace admin, click your picture, then Preferences, then Advanced.',
+    'Under API, click Generate and copy the key.', 'Paste it below and click Connect.']);
+  if (!c.connected) return [box];
+  if (c.workspaces.length > 1 && !c.workspace) {
+    return [box, card(el('div', { className: 'bar' }, 'This key can see more than one Clockify workspace. Which one should be used?',
+      select(c.workspaces.map(w => [w.id, w.name]), '', async v => { await api('PUT', 'clockify', { workspace: v }); await refresh(); }, 'Choose a workspace')))];
   }
   const when = at => { const d = new Date(at * 1000); return `${iso(d)} ${clock12(d)}`; };
   const run = push => async () => {
@@ -746,20 +793,16 @@ async function clockifyScreen() {
       l ? el('div', {}, `Last sync ${when(l.at)} (${l.days} days back): ${l.pulled} brought in, ${l.matched} matched to entries already here, ${l.sent} sent to Clockify, ${l.waiting} here not in Clockify.`) : el('div', {}, 'No sync yet. Start with “Bring in new Clockify entries”: it changes nothing in Clockify.'),
       l?.error ? el('div', { className: 'warn' }, `Stopped early: ${l.error}`) : null,
       l ? Object.entries(l.skipped).map(([why, n]) => el('div', {}, `Skipped ${n}: ${why}`)) : null,
-      el('div', {}, 'New Clockify entries are brought in every hour automatically. Entries are matched by person, start and end time, so nothing is copied twice. Edits and deletions are not carried across: change those in both places. At most 40 entries are sent to Clockify per run.')))];
+      el('div', {}, 'New Clockify entries are brought in every hour automatically. Entries are matched by person, start and end time, so nothing is copied twice. Edits and deletions are not carried across: change those in both places. At most 40 entries are sent to Clockify per run.'))), box];
 }
 
 // Links projects to HubSpot Service records and sends each project's hours there. Only in the hosted build.
 async function hubspotScreen() {
   const h = await api('GET', 'hubspot');
-  if (!h.connected) {
-    return [card(el('div', { className: 'bar head' }, 'HubSpot is not connected yet'),
-      el('div', { className: 'note' },
-        el('div', {}, '1. In HubSpot, create a private app (or service key) with these scopes: ',
-          el('b', {}, 'crm.objects.services.read, crm.objects.services.write, crm.schemas.services.read, crm.schemas.services.write'), '.'),
-        el('div', {}, '2. In Netlify, open Project configuration, then Environment variables, and add ', el('b', {}, 'HUBSPOT_TOKEN'), ' with that app’s access token.'),
-        el('div', {}, '3. In Netlify, open Deploys and choose Trigger deploy. Then come back to this screen.')))];
-  }
+  const box = keyBox(h, 'HubSpot', 'hubspot', ['In HubSpot, open Settings, then Integrations, then Private Apps (or Legacy Apps), and create a private app.',
+    'Give it these scopes: crm.objects.services.read, crm.objects.services.write, crm.schemas.services.read, crm.schemas.services.write.',
+    'Copy the app’s access token, paste it below and click Connect.']);
+  if (!h.connected) return [box];
   const when = at => { const d = new Date(at * 1000); return `${iso(d)} ${clock12(d)}`; };
   const linked = data.projects.filter(p => p.hubspot_service_id).length;
   const known = new Set(h.services.map(s => s.id));
@@ -779,7 +822,7 @@ async function hubspotScreen() {
     el('span', {}, dot(p.color), p.name), p.client,
     select([...h.services.map(s => [s.id, s.name]),
         ...(p.hubspot_service_id && !known.has(p.hubspot_service_id) ? [[p.hubspot_service_id, `Service ${p.hubspot_service_id} (not found in HubSpot)`]] : [])],
-      p.hubspot_service_id || '', async v => { await api('PUT', `hubspot/${p.id}`, { service_id: v }); await refresh(); }, 'Not linked')])))];
+      p.hubspot_service_id || '', async v => { await api('PUT', `hubspot/${p.id}`, { service_id: v }); await refresh(); }, 'Not linked')]))), box];
 }
 
 // third item: who sees the menu link (the server enforces access on its own)

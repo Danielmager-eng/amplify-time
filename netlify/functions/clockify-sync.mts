@@ -3,15 +3,16 @@ import type { Config } from "@netlify/functions";
 import { getConnectionString } from "@netlify/database";
 import pg from "pg";
 import { Db } from "../../src/core.mts";
-import { clockify, status, sync } from "../../src/clockify.mts";
+import { clockify, load, status, sync } from "../../src/clockify.mts";
 
 export default async () => {
-  if (!clockify.key()) return; // not connected: nothing to do
   const pool = new pg.Pool({ connectionString: getConnectionString(), max: 1 });
   const client = await pool.connect();
   try {
     await client.query("begin");
     const db = new Db(client);
+    await load(db);
+    if (!clockify.key()) return void (await client.query("rollback")); // not connected: nothing to do
     console.log("Clockify sync", await sync(db, 14, (await status(db)).push));
     await client.query("commit");
   } catch (e) {

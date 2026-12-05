@@ -3,15 +3,17 @@ import type { Config } from "@netlify/functions";
 import { getConnectionString } from "@netlify/database";
 import pg from "pg";
 import { Db } from "../../src/core.mts";
-import { hubspot, sync } from "../../src/hubspot.mts";
+import { hubspot, load, sync } from "../../src/hubspot.mts";
 
 export default async () => {
-  if (!hubspot.token()) return; // not connected: nothing to do
   const pool = new pg.Pool({ connectionString: getConnectionString(), max: 1 });
   const client = await pool.connect();
   try {
     await client.query("begin");
-    console.log("HubSpot sync", await sync(new Db(client)));
+    const db = new Db(client);
+    await load(db);
+    if (!hubspot.token()) return void (await client.query("rollback")); // not connected: nothing to do
+    console.log("HubSpot sync", await sync(db));
     await client.query("commit");
   } catch (e) {
     await client.query("rollback").catch(() => {});

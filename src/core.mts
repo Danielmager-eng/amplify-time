@@ -715,8 +715,8 @@ async function bootstrap(db: Db, user: any) {
     reports: (await db.rows("select * from saved_reports where user_id=? or shared=1 order by name", user.id))
       .map((r) => ({ ...r, settings: JSON.parse(r.settings), mine: r.user_id === user.id })),
     groups: [],
-    clockify: clock.clockify.key() !== "",
-    hubspot: hub.hubspot.token() !== "", // whether the HubSpot key is set; the screen itself is for admins
+    clockify: true, // these two screens exist in this build; each one says whether it is connected
+    hubspot: true, // whether the HubSpot key is set; the screen itself is for admins
   };
   let tracked = managed; // projects whose total hours this person may see
   if (isAdmin(user)) {
@@ -835,6 +835,11 @@ async function api(db: Db, user: any, method: string, parts: string[], q: any, b
   if (name === "clockify") { // two-way sync while the team uses both; see clockify.mts
     needAdmin(user);
     if (route === "GET clockify") return clock.status(db);
+    if (route === "PUT clockify" && (has(body, "key") || has(body, "workspace"))) {
+      await clock.saveKey(db, body.key, body.workspace);
+      await log(db, user, has(body, "key") ? (body.key ? "Saved a Clockify API key" : "Removed the Clockify API key") : "Chose the Clockify workspace");
+      return {}; // the key itself is never written to the log or sent back
+    }
     if (route === "PUT clockify") return clock.setPush(db, body.push);
     if (route === "POST clockify") {
       const r = await clock.sync(db, body.days, !!body.push);
@@ -846,6 +851,11 @@ async function api(db: Db, user: any, method: string, parts: string[], q: any, b
     needAdmin(user);
     if (route === "GET hubspot") return hub.status(db);
     if (route === "PUT hubspot" && ident) return hub.link(db, ident, body.service_id);
+    if (route === "PUT hubspot" && has(body, "key")) {
+      await hub.saveKey(db, body.key);
+      await log(db, user, body.key ? "Saved a HubSpot access token" : "Removed the HubSpot access token");
+      return {};
+    }
     if (route === "POST hubspot") {
       const result = await hub.sync(db);
       await log(db, user, `Sent hours to HubSpot for ${result.services} services`);

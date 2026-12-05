@@ -35,8 +35,7 @@ send new entries made here to Clockify. New Clockify entries also come in every 
 start and end time and remember their Clockify id, so nothing is copied twice. Edits and deletions are not carried
 across. The code is in `src/clockify.mts`.
 
-To connect: generate an API key in Clockify as a workspace admin, put it in the Netlify environment variable
-`CLOCKIFY_API_KEY` (and `CLOCKIFY_WORKSPACE_ID` if the key can see more than one workspace), and redeploy.
+To connect: generate an API key in Clockify as a workspace admin and paste it in on the Clockify screen.
 
 ## HubSpot Services (Netlify build only)
 
@@ -45,8 +44,10 @@ that Service (hours tracked, billable hours, hours this month, last updated), on
 back into time entries. The code is in `src/hubspot.mts`.
 
 To connect: create a HubSpot private app with the scopes `crm.objects.services.read`, `crm.objects.services.write`,
-`crm.schemas.services.read` and `crm.schemas.services.write`, put its access token in the Netlify environment variable
-`HUBSPOT_TOKEN`, and redeploy. The token is never stored in this repository.
+`crm.schemas.services.read` and `crm.schemas.services.write`, and paste its access token in on the HubSpot screen.
+
+Keys for both are checked before they are saved, kept in the database (never in this repository), and never sent back
+to the browser. The environment variables `CLOCKIFY_API_KEY`, `CLOCKIFY_WORKSPACE_ID` and `HUBSPOT_TOKEN` also work.
 
 ## Working on it locally
 

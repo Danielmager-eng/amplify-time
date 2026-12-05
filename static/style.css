@@ -103,3 +103,5 @@ header{position:relative}
 @keyframes slide{from{background-position:-40% 0}to{background-position:140% 0}}
 @media(min-width:800px){header{position:sticky}}
 @media print{body.busy header::after{display:none}}
+.pill.hot{background:#fff3e0;color:#e65100}
+.pill.over{background:#ffebee;color:#c62828}
