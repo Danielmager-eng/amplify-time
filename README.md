@@ -28,6 +28,16 @@ person has confirmed by email, and only while Identity's email confirmation stay
 Hours and rates are never stored in this repository: import the Clockify CSV on
 the Import screen and enter rates on the Team screen after the first deploy.
 
+## Clockify sync (Netlify build only)
+
+For the time the team uses both. On the Clockify screen an admin can bring in new Clockify entries and, if they choose,
+send new entries made here to Clockify. New Clockify entries also come in every hour. Entries are matched by person,
+start and end time and remember their Clockify id, so nothing is copied twice. Edits and deletions are not carried
+across. The code is in `src/clockify.mts`.
+
+To connect: generate an API key in Clockify as a workspace admin, put it in the Netlify environment variable
+`CLOCKIFY_API_KEY` (and `CLOCKIFY_WORKSPACE_ID` if the key can see more than one workspace), and redeploy.
+
 ## HubSpot Services (Netlify build only)
 
 Admins link each project to a HubSpot Service on the HubSpot screen. The app then writes four "Amplify Time" fields onto

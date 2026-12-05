@@ -477,7 +477,24 @@ async function dashboard() {
   return [el('div', { className: 'stats' }, stat('Today', entries.filter(e => e.day === today)),
     stat('This week', entries.filter(e => e.day >= weekOf(today))), stat('This month', thisMonth),
     stat('Billable this month', thisMonth.filter(e => e.billable))),
+    weekByPerson(entries.filter(e => e.day >= weekOf(today))),
     breakdown('This month by project', 'project'), data.users.length > 1 ? breakdown('This month by person', 'user') : null];
+}
+// For anyone who sees other people's time: who has logged what this week, with the people who have logged nothing on top.
+function weekByPerson(week) {
+  const people = data.users.filter(u => u.active && (isAdmin() || u.id === data.me.id || data.team.includes(u.id)));
+  if (people.length < 2) return null;
+  const hours = new Map(people.map(u => [u.id, 0]));
+  for (const e of week) if (hours.has(e.user_id)) hours.set(e.user_id, hours.get(e.user_id) + e.seconds);
+  const most = Math.max(1, ...hours.values());
+  const none = people.filter(u => !hours.get(u.id)).length;
+  return card(el('div', { className: 'bar head' }, el('span', {}, 'This week by person'),
+      el('span', {}, none ? `${none} of ${people.length} have not logged time yet` : 'Everyone has logged time')),
+    people.sort((a, b) => hours.get(a.id) - hours.get(b.id) || a.name.localeCompare(b.name)).map(u => el('div', { className: 'row' },
+      el('span', { className: 'grow' }, u.name),
+      hours.get(u.id) ? el('div', { className: 'progress' }, el('div', { style: `width:${hours.get(u.id) / most * 100}%` }))
+        : el('span', { className: 'pill off' }, 'No time yet'),
+      el('span', { className: 'time' }, duration(hours.get(u.id))))));
 }
 
 async function approvals() {
@@ -695,6 +712,43 @@ async function audit() {
       : el('div', { className: 'row muted' }, 'Nothing recorded yet.'))];
 }
 
+// Two-way sync with Clockify while the team uses both. Only in the hosted build.
+let syncDays = '45';
+async function clockifyScreen() {
+  const c = await api('GET', 'clockify');
+  if (!c.connected) {
+    return [card(el('div', { className: 'bar head' }, 'Clockify is not connected yet'),
+      el('div', { className: 'note' },
+        el('div', {}, '1. In Clockify, signed in as a workspace admin, open Preferences, then Advanced, and generate an API key.'),
+        el('div', {}, '2. In Netlify, open Project configuration, then Environment variables, and add ', el('b', {}, 'CLOCKIFY_API_KEY'), ' with that key.'),
+        el('div', {}, '3. In Netlify, open Deploys and choose Trigger deploy. Then come back to this screen.')))];
+  }
+  const when = at => { const d = new Date(at * 1000); return `${iso(d)} ${clock12(d)}`; };
+  const run = push => async () => {
+    if (push && !confirm('This creates time entries in Clockify for everything made here that Clockify does not have yet. Continue?')) return;
+    const r = await api('POST', 'clockify', { days: syncDays, push });
+    await refresh();
+    say(r.error ? `Stopped early: ${r.error}` : `Brought in ${r.pulled}, matched ${r.matched}, sent ${r.sent}.`, !r.error);
+  };
+  const l = c.last;
+  return [card(
+    el('div', { className: 'bar' }, el('b', {}, 'Clockify'), el('span', { className: 'pill' }, 'Connected'),
+      el('span', { className: 'muted' }, `${c.linked} entries here are matched to Clockify.`)),
+    el('div', { className: 'bar' }, 'Look back',
+      select([['7', '7 days'], ['45', '45 days'], ['120', '120 days'], ['400', 'A year']], syncDays, v => { syncDays = v; }),
+      button('Bring in new Clockify entries', run(false), 'primary'),
+      button(l?.waiting ? `Also send ${l.waiting} entries to Clockify` : 'Also send new entries to Clockify', run(true))),
+    el('div', { className: 'bar' }, check('Every hour, also send new entries made here to Clockify', c.push, async v => {
+      await api('PUT', 'clockify', { push: v });
+      await refresh();
+    })),
+    el('div', { className: 'note' },
+      l ? el('div', {}, `Last sync ${when(l.at)} (${l.days} days back): ${l.pulled} brought in, ${l.matched} matched to entries already here, ${l.sent} sent to Clockify, ${l.waiting} here not in Clockify.`) : el('div', {}, 'No sync yet. Start with “Bring in new Clockify entries”: it changes nothing in Clockify.'),
+      l?.error ? el('div', { className: 'warn' }, `Stopped early: ${l.error}`) : null,
+      l ? Object.entries(l.skipped).map(([why, n]) => el('div', {}, `Skipped ${n}: ${why}`)) : null,
+      el('div', {}, 'New Clockify entries are brought in every hour automatically. Entries are matched by person, start and end time, so nothing is copied twice. Edits and deletions are not carried across: change those in both places. At most 40 entries are sent to Clockify per run.')))];
+}
+
 // Links projects to HubSpot Service records and sends each project's hours there. Only in the hosted build.
 async function hubspotScreen() {
   const h = await api('GET', 'hubspot');
@@ -732,6 +786,7 @@ async function hubspotScreen() {
 const screens = { tracker: ['Time tracker', tracker], dashboard: ['Dashboard', dashboard], reports: ['Reports', reports],
   approvals: ['Approvals', approvals, () => isAdmin() || data.team.length], projects: ['Projects', projects],
   team: ['Team', team, isAdmin], lists: ['Clients & tags', lists, isAdmin], importer: ['Import', importer, isAdmin],
+  clockify: ['Clockify', clockifyScreen, () => isAdmin() && data.clockify !== undefined],
   hubspot: ['HubSpot', hubspotScreen, () => isAdmin() && data.hubspot !== undefined],
   audit: ['Audit log', audit, isAdmin] };
 
@@ -744,8 +799,13 @@ async function render() {
     if (hosted()) await window.auth.logout(); else await api('POST', 'logout', {});
     await signIn();
   }, 'link'));
-  const content = await screens[view][1]();
-  if (turn === drawing) $('main').replaceChildren(...content.filter(Boolean));
+  document.body.classList.add('busy'); // a thin moving bar under the header while a screen loads
+  try {
+    const content = await screens[view][1]();
+    if (turn === drawing) $('main').replaceChildren(...content.filter(Boolean));
+  } finally {
+    if (turn === drawing) document.body.classList.remove('busy');
+  }
 }
 async function refresh() { data = await api('GET', 'bootstrap'); await render(); }
 // Bring back the last report view, only for the same person who saved it.

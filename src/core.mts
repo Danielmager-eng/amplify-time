@@ -2,6 +2,7 @@
 // Who is calling is decided outside this file (Netlify Identity in production) and passed in as an email.
 import { strToU8, zipSync } from "fflate";
 import pg from "pg";
+import * as clock from "./clockify.mts";
 import * as hub from "./hubspot.mts";
 
 pg.types.setTypeParser(20, Number); // bigint columns (clock times) come back as numbers
@@ -76,7 +77,7 @@ export function weekOf(day: string) {
   return addDays(validDay(day), -new Date(`${day}T00:00:00Z`).getUTCDay());
 }
 export const isAdmin = (u: any) => u.role === "owner" || u.role === "admin";
-function needAdmin(u: any) {
+export function needAdmin(u: any) {
   if (!isAdmin(u)) throw new Fail(403, "Only owners and admins can do that.");
 }
 async function teamOf(db: Db, user: any): Promise<Set<number>> {
@@ -97,7 +98,7 @@ function requiredName(body: any) {
   return name;
 }
 /** Audit log: who did what, and whose time or account it touched. Never holds rates or amounts. */
-async function log(db: Db, user: any, what: string, about: number | null = null) {
+export async function log(db: Db, user: any, what: string, about: number | null = null) {
   await db.run("insert into audit(at,user_id,about_id,what) values(?,?,?,?)", now(), user.id, about, what.slice(0, 500));
 }
 
@@ -545,7 +546,7 @@ function readWhen(day: string, clock: string, dayFirst: boolean): number {
  *  Clock times in the file are read in the importing person's timezone (body.zone, sent by the browser). */
 // Writes many rows in a few statements (500 rows each). Returns the new ids, in the order the rows were given,
 // when the ending asks for them.
-async function bulk(db: Db, head: string, rows: any[][], ending = ""): Promise<number[]> {
+export async function bulk(db: Db, head: string, rows: any[][], ending = ""): Promise<number[]> {
   const ids: number[] = [];
   for (let at = 0; at < rows.length; at += 500) {
     const part = rows.slice(at, at + 500);
@@ -714,6 +715,7 @@ async function bootstrap(db: Db, user: any) {
     reports: (await db.rows("select * from saved_reports where user_id=? or shared=1 order by name", user.id))
       .map((r) => ({ ...r, settings: JSON.parse(r.settings), mine: r.user_id === user.id })),
     groups: [],
+    clockify: clock.clockify.key() !== "",
     hubspot: hub.hubspot.token() !== "", // whether the HubSpot key is set; the screen itself is for admins
   };
   let tracked = managed; // projects whose total hours this person may see
@@ -829,6 +831,16 @@ async function api(db: Db, user: any, method: string, parts: string[], q: any, b
     needAdmin(user);
     return db.rows(`select a.id, a.at, a.what, u.name who, o.name about from audit a join users u on u.id=a.user_id
                     left join users o on o.id=a.about_id order by a.id desc limit 1000`);
+  }
+  if (name === "clockify") { // two-way sync while the team uses both; see clockify.mts
+    needAdmin(user);
+    if (route === "GET clockify") return clock.status(db);
+    if (route === "PUT clockify") return clock.setPush(db, body.push);
+    if (route === "POST clockify") {
+      const r = await clock.sync(db, body.days, !!body.push);
+      await log(db, user, `Clockify sync: ${r.pulled} brought in, ${r.matched} matched, ${r.sent} sent`);
+      return r;
+    }
   }
   if (name === "hubspot") { // hours go out to HubSpot Service records; see hubspot.mts
     needAdmin(user);

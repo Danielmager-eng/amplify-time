@@ -336,3 +336,67 @@ test("hours go to linked HubSpot services, for admins only", async () => {
     Object.assign(hubspot, real);
   }
 });
+
+test("Clockify sync brings entries in once, matches imported ones, and sends new ones only when asked", async () => {
+  const { clockify } = await import("../src/clockify.mts");
+  const real = { ...clockify };
+  const t0 = Math.floor(Date.now() / 1000) - 86400 - 3600;
+  const iso = (s) => new Date(s * 1000).toISOString();
+  const theirs = [ // what Clockify holds for Ruth
+    { id: "c1", description: "from clockify", billable: true, timeInterval: { start: iso(t0), end: iso(t0 + 1800) },
+      project: { name: "Brand New Project", clientName: "New Client", color: "#123456" }, tags: [{ name: "Fresh tag" }] },
+    { id: "c2", description: "already imported by CSV", billable: true, timeInterval: { start: iso(t0 + 4000), end: iso(t0 + 5000) } },
+    { id: "c3", description: "still running", billable: true, timeInterval: { start: iso(t0 + 9000), end: null } },
+  ];
+  const created = [];
+  try {
+    clockify.key = () => "";
+    assert.equal((await call(AVI, "GET", "clockify"))[1].connected, false);
+    clockify.key = () => "k";
+    clockify.workspace = () => "";
+    clockify.fetch = async (url, init) => {
+      assert.equal(init.headers["X-Api-Key"], "k");
+      const path = url.replace("https://api.clockify.me/api/v1", "");
+      if (path === "/workspaces") return Response.json([{ id: "w1", name: "AmplifyOps" }]);
+      if (path.startsWith("/workspaces/w1/users")) return Response.json([{ id: "u-ruth", email: emails[RUTH].toUpperCase(), settings: { timeZone: "America/New_York" } }, { id: "u-x", email: "stranger@x.io" }]);
+      if (path.startsWith("/workspaces/w1/user/u-ruth/time-entries") && init.method === "GET") return Response.json([...theirs, ...created]);
+      if (path.startsWith("/workspaces/w1/projects")) return Response.json([{ id: "p9", name: "brand new project" }]);
+      if (path.startsWith("/workspaces/w1/tags")) return Response.json([{ id: "t9", name: "Fresh tag" }]);
+      if (path === "/workspaces/w1/user/u-ruth/time-entries" && init.method === "POST") {
+        const b = JSON.parse(init.body);
+        const made = { id: `new${created.length}`, description: b.description, billable: b.billable, timeInterval: { start: b.start, end: b.end }, sentProject: b.projectId, sentTags: b.tagIds };
+        created.push(made);
+        return Response.json(made, { status: 201 });
+      }
+      return Response.json({ message: `unexpected ${path}` }, { status: 404 });
+    };
+    assert.equal(await status(RUTH, "POST", "clockify", {}), 403);
+    await call(RUTH, "POST", "entries", { description: "already imported by CSV", project_id: project, tag_ids: [tag], start: t0 + 4000, end: t0 + 5000, tz: 0 });
+    let [code, r] = await call(AVI, "POST", "clockify", { days: 7, push: false });
+    assert.deepEqual([code, r.pulled, r.matched, r.sent], [200, 1, 1, 0]);
+    const mine = (await call(RUTH, "GET", "entries"))[1];
+    assert.equal(mine.length, 2); // the running one waits; the imported one was matched, not copied
+    const got = mine.find((e) => e.description === "from clockify");
+    assert.deepEqual([got.project, got.seconds, got.tags.map((t) => t.name ?? t)[0]], ["Brand New Project", 1800, "Fresh tag"]);
+    [code, r] = await call(AVI, "POST", "clockify", { days: 7 });
+    assert.deepEqual([r.pulled, r.matched, r.sent, r.waiting], [0, 0, 0, 0]); // nothing twice
+    // a new entry made here goes to Clockify only when asked, and only once
+    const boot = (await call(AVI, "GET", "bootstrap"))[1];
+    const fresh = boot.projects.find((p) => p.name === "Brand New Project").id;
+    await call(RUTH, "POST", "entries", { description: "made here", project_id: fresh, tag_ids: [boot.tags.find((t) => t.name === "Fresh tag").id], start: t0 + 20000, end: t0 + 20600, tz: 0 });
+    await call(RUTH, "POST", "entries", { description: "project unknown to clockify", project_id: project, tag_ids: [tag], start: t0 + 30000, end: t0 + 30600, tz: 0 });
+    [code, r] = await call(AVI, "POST", "clockify", { days: 7 });
+    assert.deepEqual([r.sent, r.waiting, created.length], [0, 2, 0]);
+    [code, r] = await call(AVI, "POST", "clockify", { days: 7, push: true });
+    assert.deepEqual([r.sent, r.waiting, created.length], [1, 1, 1]);
+    assert.deepEqual([created[0].description, created[0].sentProject, created[0].sentTags], ["made here", "p9", ["t9"]]);
+    [code, r] = await call(AVI, "POST", "clockify", { days: 7, push: true });
+    assert.deepEqual([r.pulled, r.sent, created.length], [0, 0, 1]);
+    assert.equal((await call(RUTH, "GET", "entries"))[1].length, 4);
+    // an approved week here is left alone
+    assert.equal(await status(AVI, "PUT", "clockify", { push: true }), 200);
+    assert.equal((await call(AVI, "GET", "clockify"))[1].push, true);
+  } finally {
+    Object.assign(clockify, real);
+  }
+});
