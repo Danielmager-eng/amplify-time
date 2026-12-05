@@ -313,7 +313,7 @@ async function reports() {
     button('Summary CSV', () => download(`Time_Report_Summary_${filters.from}_${filters.to}.csv`, [summaryHead, ...flat]), 'link'),
     button('Excel (summary + detailed)', async () => {
       const res = await fetch(`/api/export.xlsx?${query()}`, { method: 'POST', headers: { 'X-App': '1', 'Content-Type': 'application/json' },
-        body: JSON.stringify({ summary: [summaryHead, ...flat.map(r => r.map((v, i) => i > 2 ? +v : v))],
+        body: JSON.stringify({ summary: [summaryHead, ...flat.map(r => r.map((v, i) => i > 2 && v !== '' ? +v : v))],
           allocation: allocRows.length ? [allocHead, ...allocRows] : null }) });
       if (!res.ok) throw new Error((await res.json()).error);
       saveFile(`Time_Report_${filters.from}_${filters.to}.xlsx`, URL.createObjectURL(await res.blob()));
@@ -354,7 +354,11 @@ async function reports() {
     }, 'link') : null);
   const totals = el('div', { className: 'bar head' },
     el('span', {}, 'Total: ', el('b', {}, duration(sum(entries))), '   Billable: ', el('b', {}, duration(sum(entries.filter(e => e.billable))))),
-    money ? el('span', {}, `Amount: ${usd(entries.reduce((t, e) => t + e.amount, 0))}   Cost: ${usd(entries.reduce((t, e) => t + e.cost, 0))}`) : null);
+    money ? (() => { // what was earned, what it cost in people's time, and what is left
+      const earned = entries.reduce((t, e) => t + e.amount, 0), spent = entries.reduce((t, e) => t + e.cost, 0);
+      return el('span', {}, `Amount: ${usd(earned)}   Cost: ${usd(spent)}   Profit: `, el('b', {}, usd(earned - spent)),
+        earned ? ` (${Math.round((earned - spent) / earned * 100) || 0}% margin)` : '');
+    })() : null);
 
   const days = [];
   for (let d = filters.from; d <= filters.to && days.length < 92; d = addDays(d, 1)) days.push(d);
@@ -369,10 +373,17 @@ async function reports() {
   const hours = s => (s / 3600).toFixed(2);
   const billed = items => sum(items.filter(e => e.billable));
   const amount = items => items.reduce((t, e) => t + (e.amount || 0), 0);
-  const summaryHead = [keys[filters.group1], keys[filters.group2], 'Duration (h)', 'Duration (decimal)', 'Billable (decimal)', ...(money ? ['Amount (USD)'] : [])];
+  const cost = items => items.reduce((t, e) => t + (e.cost || 0), 0);
+  // Margin is profit as a share of the amount billed; blank when nothing was billed.
+  const margin = items => amount(items) ? String(Math.round((amount(items) - cost(items)) / amount(items) * 100) || 0) : '';
+  const summaryHead = [keys[filters.group1], keys[filters.group2], 'Duration (h)', 'Duration (decimal)', 'Billable (decimal)',
+    ...(money ? ['Amount (USD)', 'Cost (USD)', 'Profit (USD)', 'Margin (%)'] : [])];
   const line = (label, items) => [label, duration(sum(items)), hours(sum(items)), duration(billed(items)),
-    `${(sum(items) / all * 100).toFixed(0)}%`, ...(money ? [usd(amount(items))] : [])];
-  const csvLine = (a, b, items) => [a, b, duration(sum(items)), hours(sum(items)), hours(billed(items)), ...(money ? [amount(items).toFixed(2)] : [])];
+    `${(sum(items) / all * 100).toFixed(0)}%`, ...(money ? [usd(amount(items)), usd(cost(items)),
+      el('span', { style: amount(items) - cost(items) < 0 ? 'color:#c62828;font-weight:600' : '' }, usd(amount(items) - cost(items))),
+      margin(items) === '' ? '' : `${margin(items)}%`] : [])];
+  const csvLine = (a, b, items) => [a, b, duration(sum(items)), hours(sum(items)), hours(billed(items)),
+    ...(money ? [amount(items).toFixed(2), cost(items).toFixed(2), (amount(items) - cost(items)).toFixed(2), margin(items)] : [])];
   const first = [...Map.groupBy(entries, e => e[filters.group1] || '(none)')].sort((a, b) => a[0].localeCompare(b[0]));
   // Clicking a person or project opens their entries in the Detailed tab.
   const drillKey = { user: 'user_id', project: 'project_id' }[filters.group1];
@@ -455,7 +466,7 @@ async function reports() {
     table(['Date', 'Time', 'User', 'Description', 'Project', 'Client', 'Tags', 'Billable', 'Duration', 'Decimal', 'Requester', 'Delivery Area'], detail));
   if (reportTab === 'detailed') return [tabs, card(bar, saved, exports, totals), detailed];
   return [tabs, card(bar, saved, exports, totals, chart),
-    card(grouping, table(['Title', 'Duration', 'Decimal', 'Billable', 'Share', ...(money ? ['Amount'] : [])], groups),
+    card(grouping, table(['Title', 'Duration', 'Decimal', 'Billable', 'Share', ...(money ? ['Amount', 'Cost', 'Profit', 'Margin'] : [])], groups),
       entries.length ? el('div', { className: 'pie' }, el('div', { className: 'donut', style: `background:conic-gradient(${slices.join(',')})` }),
         el('div', {}, first.map(([name, list], i) => el('div', {}, dot(palette[i % palette.length]), `${name} · ${hours(sum(list))}h`)))) : null),
     allocation];
