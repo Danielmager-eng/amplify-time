@@ -2,6 +2,7 @@
 // Who is calling is decided outside this file (Netlify Identity in production) and passed in as an email.
 import { strToU8, zipSync } from "fflate";
 import pg from "pg";
+import * as hub from "./hubspot.mts";
 
 pg.types.setTypeParser(20, Number); // bigint columns (clock times) come back as numbers
 
@@ -424,7 +425,6 @@ async function saveUser(db: Db, user: any, method: string, ident: number | null,
   if (method === "POST") {
     const role = body.role ?? "member";
     if (role !== "admin" && role !== "member") throw new Fail(400, "New people can be a member or an admin.");
-    if (role === "admin" && !owner) throw new Fail(403, "Only the owner can add admins.");
     const name = requiredName(body);
     const email = String(body.email ?? "").trim().toLowerCase();
     if (!email.includes("@")) throw new Fail(400, "A valid email is required.");
@@ -437,9 +437,11 @@ async function saveUser(db: Db, user: any, method: string, ident: number | null,
   const role = body.role ?? target.role;
   const active = flag(body.active ?? target.active);
   const canRates = flag(body.can_rates ?? target.can_rates);
-  const guarded = target.role !== "member" || target.can_rates;
-  if (!owner && (guarded || role !== target.role || canRates !== target.can_rates)) {
-    throw new Fail(403, "Only the owner can change admins, roles or rate access.");
+  // As in Clockify: the owner and admins manage everyone except the owner. Seeing rates is the owner's to give.
+  if (!owner && target.role === "owner") throw new Fail(403, "Only the owner can change the owner.");
+  if (!owner && canRates !== target.can_rates) throw new Fail(403, "Only the owner can change rate access.");
+  if (target.id === user.id && (role !== target.role || active !== target.active)) {
+    throw new Fail(400, "You cannot change your own role or deactivate yourself.");
   }
   if (!["owner", "admin", "member"].includes(role) || (target.role === "owner") !== (role === "owner")) {
     throw new Fail(400, "The owner role cannot be given or removed.");
@@ -712,6 +714,7 @@ async function bootstrap(db: Db, user: any) {
     reports: (await db.rows("select * from saved_reports where user_id=? or shared=1 order by name", user.id))
       .map((r) => ({ ...r, settings: JSON.parse(r.settings), mine: r.user_id === user.id })),
     groups: [],
+    hubspot: hub.hubspot.token() !== "", // whether the HubSpot key is set; the screen itself is for admins
   };
   let tracked = managed; // projects whose total hours this person may see
   if (isAdmin(user)) {
@@ -826,6 +829,16 @@ async function api(db: Db, user: any, method: string, parts: string[], q: any, b
     needAdmin(user);
     return db.rows(`select a.id, a.at, a.what, u.name who, o.name about from audit a join users u on u.id=a.user_id
                     left join users o on o.id=a.about_id order by a.id desc limit 1000`);
+  }
+  if (name === "hubspot") { // hours go out to HubSpot Service records; see hubspot.mts
+    needAdmin(user);
+    if (route === "GET hubspot") return hub.status(db);
+    if (route === "PUT hubspot" && ident) return hub.link(db, ident, body.service_id);
+    if (route === "POST hubspot") {
+      const result = await hub.sync(db);
+      await log(db, user, `Sent hours to HubSpot for ${result.services} services`);
+      return result;
+    }
   }
   if (route === "POST projects") return saveProject(db, user, null, body);
   if (route === "PUT projects" && ident) return saveProject(db, user, ident, body);

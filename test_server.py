@@ -107,10 +107,16 @@ class Tests(unittest.TestCase):
             self.assertEqual(self.call(RUTH, "POST", path, {"name": "x", "email": "x@y.z", "client_id": 1})[0], 403)
         me = f"users/{self.ids[AVI]}"
         self.assertEqual(self.call(AVI, "PUT", me, {"can_rates": True})[0], 403)
-        self.assertEqual(self.call(AVI, "PUT", f"users/{self.ids[RUTH]}", {"role": "admin"})[0], 403)
-        self.assertEqual(self.call(AVI, "PUT", f"users/{self.ids[DANIEL]}", {"active": False})[0], 403)
-        self.assertEqual(self.call(AVI, "POST", "users", {"name": "n", "email": "n@x.io", "role": "admin"})[0], 403)
-        self.assertEqual(self.call(DANIEL, "PUT", f"users/{self.ids[CALEB]}", {"active": False})[0], 403)
+        self.assertEqual(self.call(DANIEL, "PUT", f"users/{self.ids[CALEB]}", {"active": False})[0], 403)  # nobody changes the owner
+        self.assertEqual(self.call(DANIEL, "PUT", f"users/{self.ids[CALEB]}", {"role": "admin"})[0], 403)
+        self.assertEqual(self.call(AVI, "PUT", me, {"role": "member"})[0], 400)  # nor themselves
+        self.assertEqual(self.call(AVI, "PUT", me, {"active": False})[0], 400)
+        self.assertEqual(self.call(RUTH, "PUT", f"users/{self.ids[JAMES]}", {"role": "admin"})[0], 403)  # members manage nobody
+        # as in Clockify, any admin manages roles and other admins
+        self.assertEqual(self.call(AVI, "PUT", f"users/{self.ids[RUTH]}", {"role": "admin"})[0], 200)
+        self.assertEqual(self.call(AVI, "PUT", f"users/{self.ids[DANIEL]}", {"active": False})[0], 200)
+        self.assertEqual(self.call(AVI, "PUT", f"users/{self.ids[DANIEL]}", {"can_rates": False})[0], 403)  # rate access stays with the owner
+        self.assertEqual(self.call(AVI, "POST", "users", {"name": "n", "email": "n@x.io", "role": "admin"})[0], 200)
         self.assertEqual(self.call(CALEB, "PUT", me, {"can_rates": True})[0], 200)
         self.assertIn("rates", self.call(AVI, "GET", "bootstrap")[1])
 

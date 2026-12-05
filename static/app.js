@@ -38,9 +38,10 @@ const dot = color => el('span', { className: 'dot', style: `background:${color |
 function guard(fn) {
   return async (...args) => { try { await fn(...args); } catch (e) { say(e.message); } };
 }
-function say(text) {
+function say(text, good = false) {
   const m = $('message');
   m.textContent = text;
+  m.className = good ? 'good' : ''; // green for "saved", red for problems
   m.style.display = 'block';
   clearTimeout(say.timer);
   say.timer = setTimeout(() => m.style.display = 'none', 6000);
@@ -571,12 +572,14 @@ async function team() {
     const r = { billable: '', cost: '', ...data.rates.find(x => x.user_id === u.id) };
     return el('span', {}, input(r.billable, v => r.billable = v, { type: 'number', min: 0, step: '0.01', placeholder: 'Billable', style: 'width:100px' }),
       input(r.cost, v => r.cost = v, { type: 'number', min: 0, step: '0.01', placeholder: 'Cost', style: 'width:100px' }),
-      button('Save', async () => { await api('PUT', `rates/${u.id}`, r); await refresh(); say('Rates saved.'); }, 'link'));
+      button('Save', async () => { await api('PUT', `rates/${u.id}`, r); await refresh(); say('Rates saved.', true); }, 'link'));
   };
   const rows = data.users.map(u => {
-    const mayChange = u.role !== 'owner' && (owner || (u.role === 'member' && !u.can_rates));
-    return [el('span', { style: u.active ? '' : 'text-decoration:line-through' }, u.name), u.email,
-      owner && u.role !== 'owner' ? select([['admin', 'Admin'], ['member', 'Member']], u.role, role => save(u, { role })()) : u.role,
+    const mayChange = u.role !== 'owner' && u.id !== me.id; // admins manage everyone but the owner and themselves
+    return [el('span', { className: u.active ? '' : 'muted' }, u.name), u.email,
+      el('span', { className: u.active ? 'pill' : 'pill off' }, u.active ? 'Active' : 'Inactive'),
+      mayChange ? select([['admin', 'Admin'], ['member', 'Member']], u.role, role => save(u, { role })())
+        : el('span', { className: `pill ${u.role}` }, u.role[0].toUpperCase() + u.role.slice(1)),
       ...(me.can_rates ? [rateCell(u)] : []),
       ...(owner ? [check('Sees rates', u.can_rates, v => save(u, { can_rates: v })())] : []),
       mayChange ? button(u.active ? 'Deactivate' : 'Reactivate', save(u, { active: !u.active }), 'link') : ''];
@@ -584,13 +587,20 @@ async function team() {
   return [card(el('div', { className: 'bar' },
     input(newUser.name, v => newUser.name = v, { placeholder: 'Name' }),
     input(newUser.email, v => newUser.email = v, { placeholder: 'Email', type: 'email' }),
-    owner ? select([['member', 'Member'], ['admin', 'Admin']], newUser.role, v => newUser.role = v) : null,
+    select([['member', 'Member'], ['admin', 'Admin']], newUser.role, v => newUser.role = v),
     button('Add new member', async () => {
       await api('POST', 'users', newUser);
       Object.assign(newUser, { name: '', email: '', role: 'member' });
       await refresh();
     }, 'primary'))),
-  card(table(['Name', 'Email', 'Role', ...(me.can_rates ? ['Rates per hour (USD)'] : []), ...(owner ? ['Rate access'] : []), ''], rows)),
+  card(table(['Name', 'Email', 'Status', 'Role', ...(me.can_rates ? ['Rates per hour (USD)'] : []), ...(owner ? ['Rate access'] : []), ''], rows)),
+  card(el('div', { className: 'bar head' }, 'What each role can do'),
+    el('div', { className: 'note' },
+      el('div', {}, el('b', {}, 'Member: '), 'tracks their own time and sees their own reports.'),
+      el('div', {}, el('b', {}, 'Manager: '), 'a member who also sees and approves time for the people or projects they are given below.'),
+      el('div', {}, el('b', {}, 'Admin: '), 'sees everyone’s time, approves weeks, and manages people, roles, projects and clients.'),
+      el('div', {}, el('b', {}, 'Owner: '), 'everything an admin can do, and the only one who decides who sees rates.'),
+      el('div', {}, 'Deactivating someone signs them out at once and keeps their past hours in reports.'))),
   teamManagers(), groupsCard()];
 }
 
@@ -685,10 +695,44 @@ async function audit() {
       : el('div', { className: 'row muted' }, 'Nothing recorded yet.'))];
 }
 
+// Links projects to HubSpot Service records and sends each project's hours there. Only in the hosted build.
+async function hubspotScreen() {
+  const h = await api('GET', 'hubspot');
+  if (!h.connected) {
+    return [card(el('div', { className: 'bar head' }, 'HubSpot is not connected yet'),
+      el('div', { className: 'note' },
+        el('div', {}, '1. In HubSpot, create a private app (or service key) with these scopes: ',
+          el('b', {}, 'crm.objects.services.read, crm.objects.services.write, crm.schemas.services.read, crm.schemas.services.write'), '.'),
+        el('div', {}, '2. In Netlify, open Project configuration, then Environment variables, and add ', el('b', {}, 'HUBSPOT_TOKEN'), ' with that app’s access token.'),
+        el('div', {}, '3. In Netlify, open Deploys and choose Trigger deploy. Then come back to this screen.')))];
+  }
+  const when = at => { const d = new Date(at * 1000); return `${iso(d)} ${clock12(d)}`; };
+  const linked = data.projects.filter(p => p.hubspot_service_id).length;
+  const known = new Set(h.services.map(s => s.id));
+  return [card(
+    el('div', { className: 'bar' }, el('b', {}, 'HubSpot Services'),
+      el('span', { className: 'pill' }, 'Connected'),
+      el('span', { className: 'muted' }, `${h.services.length} services in HubSpot, ${linked} projects linked.`),
+      button('Send hours to HubSpot now', async () => {
+        const r = await api('POST', 'hubspot', {});
+        await refresh();
+        say(`Sent ${r.hours} hours across ${r.services} services.`, true);
+      }, 'primary')),
+    h.error ? el('div', { className: 'bar warn' }, h.error) : null,
+    el('div', { className: 'note' }, h.last ? `Last sent ${when(h.last.at)}: ${h.last.hours} hours across ${h.last.services} services. ` : 'Nothing sent yet. ',
+      'Hours are also sent automatically once a day. Each linked Service gets four “Amplify Time” fields: hours tracked, billable hours, hours this month, and last updated.')),
+  card(table(['Project', 'Client', 'HubSpot service'], data.projects.map(p => [
+    el('span', {}, dot(p.color), p.name), p.client,
+    select([...h.services.map(s => [s.id, s.name]),
+        ...(p.hubspot_service_id && !known.has(p.hubspot_service_id) ? [[p.hubspot_service_id, `Service ${p.hubspot_service_id} (not found in HubSpot)`]] : [])],
+      p.hubspot_service_id || '', async v => { await api('PUT', `hubspot/${p.id}`, { service_id: v }); await refresh(); }, 'Not linked')])))];
+}
+
 // third item: who sees the menu link (the server enforces access on its own)
 const screens = { tracker: ['Time tracker', tracker], dashboard: ['Dashboard', dashboard], reports: ['Reports', reports],
   approvals: ['Approvals', approvals, () => isAdmin() || data.team.length], projects: ['Projects', projects],
   team: ['Team', team, isAdmin], lists: ['Clients & tags', lists, isAdmin], importer: ['Import', importer, isAdmin],
+  hubspot: ['HubSpot', hubspotScreen, () => isAdmin() && data.hubspot !== undefined],
   audit: ['Audit log', audit, isAdmin] };
 
 let drawing = 0;

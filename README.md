@@ -24,8 +24,19 @@ One-time setup in the Netlify dashboard:
 
 Who gets in: a person must sign in with Google **and** their email must be an active person on the Team screen.
 Anyone else sees "not on the team". A Netlify Identity password account also counts, but only for an address that
-person has confirmed by email, and only while Identity's email confirmation stays switched on. Hours and rates are never stored in this repository: import the Clockify CSV on
+person has confirmed by email, and only while Identity's email confirmation stays switched on. Owners and admins manage roles and who is active, as in Clockify; only the owner decides who sees rates.
+Hours and rates are never stored in this repository: import the Clockify CSV on
 the Import screen and enter rates on the Team screen after the first deploy.
+
+## HubSpot Services (Netlify build only)
+
+Admins link each project to a HubSpot Service on the HubSpot screen. The app then writes four "Amplify Time" fields onto
+that Service (hours tracked, billable hours, hours this month, last updated), on demand and once a day. Nothing is read
+back into time entries. The code is in `src/hubspot.mts`.
+
+To connect: create a HubSpot private app with the scopes `crm.objects.services.read`, `crm.objects.services.write`,
+`crm.schemas.services.read` and `crm.schemas.services.write`, put its access token in the Netlify environment variable
+`HUBSPOT_TOKEN`, and redeploy. The token is never stored in this repository.
 
 ## Working on it locally
 

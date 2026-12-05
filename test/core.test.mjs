@@ -105,10 +105,16 @@ test("role limits", async () => {
   }
   const me = `users/${ids[AVI]}`;
   assert.equal(await status(AVI, "PUT", me, { can_rates: true }), 403);
-  assert.equal(await status(AVI, "PUT", `users/${ids[RUTH]}`, { role: "admin" }), 403);
-  assert.equal(await status(AVI, "PUT", `users/${ids[DANIEL]}`, { active: false }), 403);
-  assert.equal(await status(AVI, "POST", "users", { name: "n", email: "n@x.io", role: "admin" }), 403);
-  assert.equal(await status(DANIEL, "PUT", `users/${ids[CALEB]}`, { active: false }), 403);
+  assert.equal(await status(DANIEL, "PUT", `users/${ids[CALEB]}`, { active: false }), 403); // nobody changes the owner
+  assert.equal(await status(DANIEL, "PUT", `users/${ids[CALEB]}`, { role: "admin" }), 403);
+  assert.equal(await status(AVI, "PUT", me, { role: "member" }), 400); // nor themselves
+  assert.equal(await status(AVI, "PUT", me, { active: false }), 400);
+  assert.equal(await status(RUTH, "PUT", `users/${ids[JAMES]}`, { role: "admin" }), 403); // members manage nobody
+  // as in Clockify, any admin manages roles and other admins
+  assert.equal(await status(AVI, "PUT", `users/${ids[RUTH]}`, { role: "admin" }), 200);
+  assert.equal(await status(AVI, "PUT", `users/${ids[DANIEL]}`, { active: false }), 200);
+  assert.equal(await status(AVI, "PUT", `users/${ids[DANIEL]}`, { can_rates: false }), 403); // rate access stays with the owner
+  assert.equal(await status(AVI, "POST", "users", { name: "n", email: "n@x.io", role: "admin" }), 200);
   assert.equal(await status(CALEB, "PUT", me, { can_rates: true }), 200);
   assert.ok("rates" in (await call(AVI, "GET", "bootstrap"))[1]);
 });
@@ -281,4 +287,52 @@ test("bad input is refused, not saved", async () => {
   assert.equal(await status(AVI, "POST", "clients", { name: "ONE" }), 409); // already exists
   assert.equal(await status(AVI, "POST", "weeks", { week: "not-a-day", action: "submit" }), 400);
   assert.equal(await status(AVI, "GET", "nothing"), 404);
+});
+
+test("hours go to linked HubSpot services, for admins only", async () => {
+  const { hubspot } = await import("../src/hubspot.mts");
+  const real = { ...hubspot };
+  const sent = [];
+  let fields = [{ name: "hs_name", groupName: "service_information" }];
+  try {
+    hubspot.token = () => "";
+    assert.equal((await call(AVI, "GET", "hubspot"))[1].connected, false);
+    assert.equal(await status(AVI, "POST", "hubspot", {}), 400); // nothing to send to yet
+    hubspot.token = () => "test-key";
+    hubspot.fetch = async (url, init) => {
+      assert.equal(init.headers.Authorization, "Bearer test-key");
+      const path = url.replace("https://api.hubapi.com", "");
+      const body = init.body ? JSON.parse(init.body) : null;
+      if (path.startsWith("/crm/v3/objects/0-162?")) {
+        return Response.json({ results: [{ id: "501", properties: { hs_name: "Retainer" } }, { id: "502", properties: { hs_name: "Audit" } }] });
+      }
+      if (path === "/crm/v3/properties/0-162" && init.method === "GET") return Response.json({ results: fields });
+      if (path === "/crm/v3/properties/0-162") { fields.push(body); return Response.json(body, { status: 201 }); }
+      if (path === "/crm/v3/objects/0-162/batch/update") { sent.push(...body.inputs); return Response.json({ results: [] }); }
+      return Response.json({ message: "unexpected" }, { status: 404 });
+    };
+    assert.equal(await status(RUTH, "GET", "hubspot"), 403);
+    assert.equal(await status(RUTH, "POST", "hubspot", {}), 403);
+    const seen = (await call(AVI, "GET", "hubspot"))[1];
+    assert.deepEqual(seen.services.map((s) => s.name), ["Audit", "Retainer"]);
+    assert.equal(await status(AVI, "PUT", `hubspot/${project}`, { service_id: "drop table" }), 400);
+    assert.equal(await status(AVI, "PUT", `hubspot/${project}`, { service_id: "501" }), 200);
+    await call(RUTH, "POST", "entries", entry(0, { billable: true }));  // 20 minutes
+    await call(RUTH, "POST", "entries", entry(0, { billable: false, start: entry().start - 7200, end: entry().start - 7200 + 2400 })); // 40
+    const [code, result] = await call(AVI, "POST", "hubspot", {});
+    assert.deepEqual([code, result.services, result.hours], [200, 1, 1]);
+    assert.equal(fields.length, 5); // the four Amplify Time fields were added once
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0].id, "501");
+    assert.equal(sent[0].properties.amplify_hours_total, 1);
+    assert.equal(sent[0].properties.amplify_hours_billable, 0.33);
+    await call(AVI, "POST", "hubspot", {});
+    assert.equal(fields.length, 5);
+    assert.equal((await call(AVI, "GET", "hubspot"))[1].last.services, 1);
+    assert.equal(await status(AVI, "PUT", `hubspot/${project}`, { service_id: "" }), 200); // unlink
+    hubspot.fetch = async () => Response.json({ message: "needs crm.objects.services.read" }, { status: 403 });
+    assert.match((await call(AVI, "GET", "hubspot"))[1].error, /missing a permission/);
+  } finally {
+    Object.assign(hubspot, real);
+  }
 });

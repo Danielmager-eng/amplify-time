@@ -65,3 +65,35 @@ button.strong{font-weight:700;padding:0;text-align:left}
   header #who{margin-left:auto}
   main{margin:0 0 0 180px;max-width:none}
 }
+/* Polish: softer cards, clearer focus and hover, calmer tables */
+body{background:#f4f7f9;color:#1f2a33;-webkit-font-smoothing:antialiased}
+header{box-shadow:0 1px 2px rgba(16,40,60,.06)}
+header strong{font-size:16px;letter-spacing:.2px}
+.card{border-radius:6px;box-shadow:0 1px 2px rgba(16,40,60,.05);overflow:hidden}
+.menu,.card:has(.menu[open]){overflow:visible}
+button,input,select{border-radius:4px;transition:border-color .12s,box-shadow .12s,background .12s}
+input:focus,select:focus,button:focus-visible{outline:0;border-color:#03a9f4;box-shadow:0 0 0 3px rgba(3,169,244,.18)}
+button:hover{border-color:#9fb3bf}
+button.primary:hover,button.on:hover{background:#0398dc;border-color:#0398dc}
+button.link:hover{text-decoration:underline}
+button:disabled{opacity:.5;cursor:default}
+th{font-size:12px;text-transform:uppercase;letter-spacing:.4px;color:#5d6d78;background:#f8fafb;border-top:0}
+tr:hover td{background:#f9fbfc}
+.head{font-weight:600;letter-spacing:.3px;text-transform:uppercase}
+.stat{border-radius:6px}
+.stat .muted,.stat>div:first-child{font-size:12px;text-transform:uppercase;letter-spacing:.4px;color:#5d6d78}
+.progress,.progress div{border-radius:3px}
+.chip{border-radius:10px}
+.pill{display:inline-block;padding:2px 9px;border-radius:10px;font-size:12px;font-weight:600;background:#e8f5e9;color:#2e7d32}
+.pill.off{background:#eceff1;color:#607d8b}
+.pill.owner{background:#fff3e0;color:#e65100}
+.pill.admin{background:#e1f5fe;color:#0277bd}
+.note{padding:10px;color:#5d6d78;font-size:13px;line-height:1.6}
+#message{border-radius:6px;box-shadow:0 4px 14px rgba(0,0,0,.2)}
+#message.good{background:#2e7d32}
+@media(min-width:800px){
+  nav button{border-left:3px solid transparent}
+  nav button:hover{background:#f4f7f9}
+  nav button.on{border-left-color:#03a9f4;background:#eaf6fd;color:#01579b}
+  main{padding:20px 24px}
+}

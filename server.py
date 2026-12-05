@@ -431,8 +431,6 @@ def save_user(db, user, method, ident, body):
         role = body.get("role", "member")
         if role not in ("admin", "member"):
             raise Fail(400, "New people can be a member or an admin.")
-        if role == "admin" and not owner:
-            raise Fail(403, "Only the owner can add admins.")
         name, email = required_name(body), str(body.get("email", "")).strip().lower()
         if "@" not in email:
             raise Fail(400, "A valid email is required.")
@@ -445,9 +443,13 @@ def save_user(db, user, method, ident, body):
     role = body.get("role", target["role"])
     active = int(bool(body.get("active", target["active"])))
     can_rates = int(bool(body.get("can_rates", target["can_rates"])))
-    protected = target["role"] != "member" or target["can_rates"]
-    if not owner and (protected or role != target["role"] or can_rates != target["can_rates"]):
-        raise Fail(403, "Only the owner can change admins, roles or rate access.")
+    # As in Clockify: the owner and admins manage everyone except the owner. Seeing rates is the owner's to give.
+    if not owner and target["role"] == "owner":
+        raise Fail(403, "Only the owner can change the owner.")
+    if not owner and can_rates != target["can_rates"]:
+        raise Fail(403, "Only the owner can change rate access.")
+    if target["id"] == user["id"] and (role != target["role"] or active != target["active"]):
+        raise Fail(400, "You cannot change your own role or deactivate yourself.")
     if role not in ("owner", "admin", "member") or (target["role"] == "owner") != (role == "owner"):
         raise Fail(400, "The owner role cannot be given or removed.")
     if role == "owner" and not (active and can_rates):
