@@ -851,6 +851,29 @@ async function api(db: Db, user: any, method: string, parts: string[], q: any, b
     return {};
   }
   if (route === "POST weeks") return changeWeek(db, user, body);
+  if (route === "GET weektotals") { // each person's tracked time per week (Sunday start), for the Approvals screen
+    const from = weekOf(validDay(q.from)), to = validDay(q.to);
+    const team = await teamOf(db, user);
+    const rows = await db.rows(`select user_id, day, sum(coalesce("end",?)-start)::float8 s from entries where day between ? and ? group by user_id, day`,
+      now(), from, to);
+    const out = new Map<string, any>();
+    for (const r of rows) {
+      if (!isAdmin(user) && r.user_id !== user.id && !team.has(r.user_id)) continue;
+      const key = `${r.user_id}|${weekOf(r.day)}`;
+      const x = out.get(key) || { user_id: r.user_id, week: weekOf(r.day), seconds: 0 };
+      x.seconds += r.s;
+      out.set(key, x);
+    }
+    return [...out.values()];
+  }
+  if (route === "POST remind") { // "Remind to submit" / "Remind to approve" from the Approvals screen
+    const team = await teamOf(db, user);
+    const users = list(body.user_ids).map(int).filter((id) => isAdmin(user) || team.has(id));
+    if (!users.length || (body.kind !== "submit" && body.kind !== "approve")) throw bad();
+    const result = await notify.remind(db, user, body.kind, users, list(body.weeks).map((w: any) => weekOf(validDay(w))));
+    await log(db, user, `Sent a reminder to ${body.kind} (${users.length} people)`);
+    return result;
+  }
   if (route === "POST clients" || route === "POST tags") {
     needAdmin(user);
     return { id: await db.insert(`insert into ${name}(name) values(?)`, requiredName(body)) };

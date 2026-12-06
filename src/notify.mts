@@ -134,6 +134,45 @@ export async function weekDecided(db: Db, target: number, week: string, state: s
 
 const hoursText = (seconds: number) => `${(seconds / 3600).toFixed(1)}h`;
 
+/** "Remind to submit": emails each person whose weeks are not sent in. "Remind to approve": emails whoever approves
+ *  them (their team managers, or the admins when they have none). Uses whatever is set up: email, Slack, or both. */
+export async function remind(db: Db, by: any, kind: "submit" | "approve", userIds: number[], weeks: string[]) {
+  const s = await status(db);
+  if (!s.slack && !s.resend) throw new Fail(400, "Set up email or Slack on the Notifications screen first.");
+  const people = await db.rows("select id,name,email,role from users where active=1 order by name");
+  const who = people.filter((u) => userIds.includes(u.id));
+  const span = [...new Set(weeks)].sort().map((w) => `week of ${w}`).join(", ");
+  const problems: string[] = [];
+  let sent = 0;
+  if (kind === "submit") {
+    for (const u of s.resend ? who : []) {
+      problems.push(...await send(db, { slack: false, email: true }, [u], "Please submit your time",
+        `${by.name} asked you to submit your time for approval (${span}). Open Amplify Time, go to Timesheet, and press Submit for approval.`));
+      sent++;
+    }
+    if (s.slack) problems.push(...await send(db, { slack: true, email: false }, [], "Time waiting to be submitted", `${who.map((u) => u.name).join(", ")}: please submit your time (${span}).`));
+  } else {
+    const approvers = new Map<number, { person: any; names: string[] }>();
+    for (const u of who) {
+      const managers = (await db.rows(`select manager_id id from team_managers where user_id=?
+        union select g.user_id from group_managers g join group_members m on m.group_id=g.group_id where m.user_id=? and g.user_id<>?`, u.id, u.id, u.id)).map((r) => r.id);
+      const list = managers.length ? people.filter((p) => managers.includes(p.id)) : people.filter((p) => p.role !== "member");
+      for (const p of list) {
+        const x = approvers.get(p.id) || { person: p, names: [] };
+        x.names.push(u.name);
+        approvers.set(p.id, x);
+      }
+    }
+    for (const { person, names } of s.resend ? approvers.values() : []) {
+      problems.push(...await send(db, { slack: false, email: true }, [person], "Timesheets waiting for your approval",
+        `${names.join(", ")} submitted time that is waiting for your approval. Open Amplify Time and go to Approvals.`));
+      sent++;
+    }
+    if (s.slack) problems.push(...await send(db, { slack: true, email: false }, [], "Timesheets waiting for approval", `Waiting for approval: ${who.map((u) => u.name).join(", ")}.`));
+  }
+  return { emails: sent, slack: s.slack, problems: [...new Set(problems)] };
+}
+
 /** The hourly check: sends whatever is due and has not been sent yet. `at` is the moment to treat as now. */
 export async function run(db: Db, at = Date.now()) {
   const c = await config(db);

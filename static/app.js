@@ -672,32 +672,131 @@ function weekByPerson(week) {
       el('span', { className: 'time' }, duration(hours.get(u.id))))));
 }
 
+// ---------- Approvals, as in Clockify: Pending, Unsubmitted and Archive tabs, weeks grouped, bulk approve, reminders ----------
+const apv = { tab: 'pending', sort: 'date', person: '', show: 'all', week: '', bare: false, open: '', sel: new Set() };
+const weekSpan = w => {
+  const f = d => new Date(d + 'T12:00').toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
+  return `${f(w)} - ${f(addDays(w, 6))}`;
+};
+// Who approves someone: their team managers (one by one or through a group), otherwise the admins.
+function approversOf(id) {
+  const ids = new Set([...(data.team_managers || []).filter(m => m.user_id === id).map(m => m.manager_id),
+    ...(data.group_managers || []).filter(g => (data.group_members || []).some(m => m.group_id === g.group_id && m.user_id === id)).map(g => g.user_id)]);
+  ids.delete(id);
+  return [...ids].map(x => data.users.find(u => u.id === x)?.name).filter(Boolean).join(', ') || '-';
+}
 async function approvals() {
-  const pending = data.weeks.filter(w => (w.status === 'submitted' || w.status === 'approved')
-    && (isAdmin() || data.team.includes(w.user_id)));
-  const out = [];
-  for (const w of pending) {
-    const entries = await api('GET', `entries?from=${w.week}&to=${addDays(w.week, 6)}&user=${w.user_id}`);
-    const act = action => async () => { await api('POST', 'weeks', { week: w.week, user_id: w.user_id, action }); await refresh(); };
-    out.push(card(el('div', { className: 'bar head' },
-      el('span', {}, `${data.users.find(u => u.id === w.user_id)?.name} · week of ${w.week} · ${duration(sum(entries))}`),
-      el('span', {}, el('span', { className: 'chip' }, w.status), ' ',
-        w.status === 'submitted' ? button('Approve', act('approve'), 'primary') : null, ' ', button('Reject', act('reject')))),
-      el('details', {}, el('summary', { className: 'bar' }, `${entries.length} entries`),
-        table(['Date', 'Description', 'Project', 'Duration'], entries.map(e => [e.day, e.description, e.project, duration(e.seconds)])))));
+  const today = iso(new Date());
+  apv.week ||= addDays(weekOf(today), -7);
+  const nameOf = id => data.users.find(u => u.id === id)?.name || '?';
+  const mineToApprove = id => isAdmin() || (data.team.includes(id) && id !== data.me.id);
+  const people = data.users.filter(u => u.active && (isAdmin() || data.team.includes(u.id)));
+  const status = (id, week) => data.weeks.find(w => w.user_id === id && w.week === week)?.status || 'open';
+  const keyOf = r => `${r.user_id}|${r.week}`;
+  const redraw = () => render();
+  const tab = k => () => { apv.tab = k; apv.sel.clear(); apv.open = ''; return redraw(); };
+
+  // the rows for this tab
+  let rows;
+  if (apv.tab === 'unsubmitted') {
+    const totals = await api('GET', `weektotals?from=${apv.week}&to=${addDays(apv.week, 6)}`);
+    rows = people.map(u => ({ user_id: u.id, week: apv.week, seconds: totals.find(t => t.user_id === u.id)?.seconds || 0, status: status(u.id, apv.week) }))
+      .filter(r => (r.status === 'open' || r.status === 'rejected') && (apv.bare || r.seconds > 0));
+  } else {
+    const wanted = data.weeks.filter(w => (apv.tab === 'pending' ? w.status === 'submitted' : (w.status === 'approved' || w.status === 'rejected'))
+      && (apv.tab === 'pending' || apv.show === 'all' || w.status === apv.show) && (isAdmin() || data.team.includes(w.user_id)));
+    const from = wanted.map(w => w.week).sort()[0];
+    const totals = from ? await api('GET', `weektotals?from=${from}&to=${today}`) : [];
+    rows = wanted.map(w => ({ user_id: w.user_id, week: w.week, status: w.status, seconds: totals.find(t => t.user_id === w.user_id && t.week === w.week)?.seconds || 0 }));
   }
-  if (!out.length) out.push(card(el('div', { className: 'bar' }, 'Nothing is waiting for approval.')));
-  // Who logged time last week but has not sent it in yet.
-  const last = addDays(weekOf(iso(new Date())), -7);
-  const logged = await api('GET', `entries?from=${last}&to=${addDays(last, 6)}`);
-  const late = [...Map.groupBy(logged, e => e.user_id)].filter(([id]) => (isAdmin() || data.team.includes(id))
-    && !data.weeks.some(w => w.user_id === id && w.week === last && w.status !== 'open' && w.status !== 'rejected'));
-  if (late.length) {
-    out.push(card(el('div', { className: 'bar head' }, `Not submitted yet for the week of ${last}`),
-      late.map(([, list]) => el('div', { className: 'row' }, el('span', { className: 'grow' }, list[0].user),
-        el('span', { className: 'time' }, duration(sum(list)))))));
+  if (apv.person) rows = rows.filter(r => r.user_id == apv.person);
+  for (const k of [...apv.sel]) if (!rows.some(r => keyOf(r) === k)) apv.sel.delete(k);
+  const chosen = rows.filter(r => apv.sel.has(keyOf(r)));
+  const act = async (list, action) => {
+    for (const r of list) await api('POST', 'weeks', { week: r.week, user_id: r.user_id, action });
+    apv.sel.clear(); await refresh();
+    say(`${action === 'approve' ? 'Approved' : 'Rejected'}: ${list.length} timesheet${list.length === 1 ? '' : 's'}.`, true);
+  };
+  const remind = async (kind, list) => {
+    if (!list.length) throw new Error('Nobody to remind.');
+    const out = await api('POST', 'remind', { kind, user_ids: [...new Set(list.map(r => r.user_id))], weeks: [...new Set(list.map(r => r.week))] });
+    say(out.problems.length ? out.problems[0] : `Reminder sent${out.emails ? ` (${out.emails} email${out.emails === 1 ? '' : 's'})` : ''}${out.slack ? ' and posted to Slack' : ''}.`, !out.problems.length);
+  };
+
+  // toolbar
+  const team = select(people.map(u => [u.id, u.name]), apv.person, v => { apv.person = v; return redraw(); }, 'Team');
+  const sort = select([['date', 'Sort by: Date'], ['user', 'Sort by: User']], apv.sort, v => { apv.sort = v; return redraw(); });
+  const which = chosen.length ? chosen : rows;
+  const tools = apv.tab === 'pending'
+    ? [sort, team, el('span', { className: 'spacer' }),
+      chosen.length ? button(`Reject (${chosen.length})`, () => confirm(`Reject ${chosen.length} timesheet(s)? They open again for changes.`) && act(chosen, 'reject'), 'outline danger') : null,
+      button('Remind to approve', () => remind('approve', which), 'outline'),
+      rows.some(r => mineToApprove(r.user_id)) ? button(chosen.length ? `Approve (${chosen.length})` : 'Approve all', () => act(which.filter(r => mineToApprove(r.user_id)), 'approve'), 'primary') : null]
+    : apv.tab === 'unsubmitted'
+      ? [el('span', { className: 'datebox' }, el('span', { className: 'cal' }), weekSpan(apv.week)),
+        button('‹', () => { apv.week = addDays(apv.week, -7); return redraw(); }, 'stepper'),
+        button('›', () => { apv.week = addDays(apv.week, 7); return redraw(); }, 'stepper'),
+        team, el('span', { className: 'spacer' }), button(chosen.length ? `Remind to submit (${chosen.length})` : 'Remind to submit', () => remind('submit', which), 'outline')]
+      : [sort, team, select([['all', 'Show all'], ['approved', 'Approved'], ['rejected', 'Rejected']], apv.show, v => { apv.show = v; return redraw(); }),
+        el('span', { className: 'spacer' }),
+        chosen.some(r => r.status === 'approved') ? button(`Withdraw approval (${chosen.filter(r => r.status === 'approved').length})`,
+          () => confirm('Withdraw approval? Those weeks open again for changes.') && act(chosen.filter(r => r.status === 'approved'), 'reject'), 'outline danger') : null];
+
+  // the expanded week: that person's entries, day by day
+  let detail = null;
+  if (apv.open) {
+    const [uid, week] = apv.open.split('|');
+    const entries = (await api('GET', `entries?from=${week}&to=${addDays(week, 6)}&user=${uid}`)).sort((a, b) => a.start - b.start);
+    detail = el('div', { className: 'apvdetail' }, entries.length ? entries.map(e => el('div', { className: 'apvline' },
+      el('span', { className: 'muted' }, dayLabel(e.day)), el('span', { className: 'grow' }, e.description || '(no description)'),
+      el('span', { style: `color:${e.color || '#999'}` }, e.project || 'No project'), el('span', { className: 'muted small' }, e.tags.join(', ')),
+      el('span', { className: 'time' }, duration(e.seconds)))) : el('div', { className: 'muted' }, 'No entries.'));
   }
-  return out;
+
+  const cols = apv.tab === 'pending' ? ['User', 'Approver', 'Time', ''] : apv.tab === 'unsubmitted' ? ['User', 'Time', 'Status', ''] : ['User', 'Time', 'Status', ''];
+  const line = r => {
+    const k = keyOf(r), open = apv.open === k;
+    const pill = r.status === 'approved' ? el('span', { className: 'apill ok' }, 'Approved') : r.status === 'rejected' ? el('span', { className: 'apill no' }, 'Rejected')
+      : r.status === 'submitted' ? el('span', { className: 'apill wait' }, 'Pending') : el('span', { className: 'apill' }, r.seconds ? 'Not submitted' : 'No time');
+    const actions = apv.tab === 'pending' && mineToApprove(r.user_id)
+      ? [button('Approve', () => act([r], 'approve'), 'link'), button('Reject', () => act([r], 'reject'), 'link danger')]
+      : apv.tab === 'archive' && r.status === 'approved' && mineToApprove(r.user_id) ? [button('Withdraw approval', () => confirm('Withdraw this approval? The week opens again for changes.') && act([r], 'reject'), 'link')]
+        : apv.tab === 'unsubmitted' ? [button('Remind', () => remind('submit', [r]), 'link')] : [];
+    return [el('div', { className: 'trow apvrow' + (open ? ' picked' : '') },
+      el('div', { className: 'pcheck' }, el('input', { type: 'checkbox', checked: apv.sel.has(k), onchange: e => { e.target.checked ? apv.sel.add(k) : apv.sel.delete(k); redraw(); } })),
+      el('div', { className: 'acol', style: 'flex:1.4' }, el('button', { type: 'button', className: 'link strong', title: 'Show the entries', onclick: () => { apv.open = open ? '' : k; redraw(); } },
+        (open ? '▾ ' : '▸ ') + nameOf(r.user_id))),
+      apv.tab === 'pending' ? el('div', { className: 'acol muted' }, approversOf(r.user_id)) : null,
+      el('div', { className: 'acol time' }, duration(r.seconds)),
+      apv.tab === 'pending' ? null : el('div', { className: 'acol' }, pill),
+      el('div', { className: 'acol aact' }, ...actions)), open ? detail : null];
+  };
+  // group by week (newest first) or by person
+  const groups = apv.sort === 'user'
+    ? groupBy([...rows].sort((a, b) => nameOf(a.user_id).localeCompare(nameOf(b.user_id)) || b.week.localeCompare(a.week)), r => nameOf(r.user_id))
+    : groupBy([...rows].sort((a, b) => b.week.localeCompare(a.week) || nameOf(a.user_id).localeCompare(nameOf(b.user_id))), r => weekSpan(r.week));
+  const block = ([title, list]) => {
+    const all = list.every(r => apv.sel.has(keyOf(r)));
+    return el('div', { className: 'card tlist apvgroup' }, el('div', { className: 'tbarhead' }, el('span', {}, title)),
+      el('div', { className: 'trow thead' },
+        el('div', { className: 'pcheck' }, el('input', { type: 'checkbox', checked: all, onchange: e => { for (const r of list) e.target.checked ? apv.sel.add(keyOf(r)) : apv.sel.delete(keyOf(r)); redraw(); } })),
+        el('div', { className: 'acol', style: 'flex:1.4' }, apv.sort === 'user' ? 'Week' : 'User'),
+        ...cols.slice(1).map(c => el('div', { className: 'acol' + (c ? '' : ' aact') }, c))),
+      list.flatMap(r => {
+        const out = line(r);
+        if (apv.sort === 'user') out[0].children[1].firstChild.textContent = (apv.open === keyOf(r) ? '▾ ' : '▸ ') + weekSpan(r.week);
+        return out;
+      }));
+  };
+  const empty = { pending: 'Nothing is waiting for approval.', unsubmitted: apv.bare ? 'Everyone has submitted this week.' : 'Nobody with time this week is missing a submission.', archive: 'No approved or rejected timesheets yet.' }[apv.tab];
+  return [el('div', { className: 'ttabs' }, button('Pending', tab('pending'), apv.tab === 'pending' ? 'on' : ''),
+      button('Unsubmitted', tab('unsubmitted'), apv.tab === 'unsubmitted' ? 'on' : ''), button('Archive', tab('archive'), apv.tab === 'archive' ? 'on' : '')),
+    el('div', { className: 'tabbody' },
+      el('div', { className: 'bar apvtools' }, ...tools),
+      groups.length ? groups.map(block) : el('div', { className: 'note' }, empty),
+      apv.tab === 'unsubmitted' ? el('div', { className: 'divider' }, button(apv.bare ? 'Hide users without time' : 'Show users without time', () => { apv.bare = !apv.bare; return redraw(); }, 'outline small')) : null),
+    el('div', { className: 'note' }, apv.tab === 'pending' ? 'Click a name to see that week’s entries. Approving locks the week; rejecting opens it again for changes. Reminders go by the email and Slack set up on the Notifications screen.'
+      : apv.tab === 'unsubmitted' ? 'People who have not sent this week in for approval yet (open or rejected).' : 'Weeks already decided. Withdrawing an approval opens the week again.')];
 }
 
 // ---------- Projects, laid out like Clockify's: filters, a table you can edit in place, bulk changes, a create pop-up ----------

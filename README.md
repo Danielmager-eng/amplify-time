@@ -60,6 +60,8 @@ with any difference of a minute or more flagged.
 - **Projects.** Filters, a table you edit in place (name, client, access), bulk changes for ticked rows (client,
   access, colour, estimate, archive, restore), a "Create new project" pop-up that can start from a template, and
   each project's amount for people with rate access.
+- **Approvals.** Pending, Unsubmitted and Archive tabs, grouped by week (or by person), with tick boxes for bulk
+  approve, reject or withdraw, a click-through to each week's entries, and "Remind to approve" / "Remind to submit".
 
 Rates over time, the ID columns in exports, logos, utilization, group managers, reminders and templates are in the
 Netlify build only.

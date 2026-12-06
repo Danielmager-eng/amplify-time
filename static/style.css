@@ -470,3 +470,23 @@ table.timesheet{font-size:12px}
 .mwrap{display:flex;flex-wrap:wrap;gap:6px 14px;align-items:center}
 .mfoot{display:flex;justify-content:flex-end;gap:14px;align-items:center;border-top:1px solid #eef1f3;padding-top:14px}
 @media print{.overlay{display:none}}
+/* Approvals, as in Clockify */
+.apvtools{margin-bottom:14px;gap:8px}
+.apvtools select{width:auto;height:32px}
+.apvgroup{margin-bottom:14px}
+.acol{flex:1}
+.aact{flex:1;justify-content:flex-end;gap:12px}
+.apvrow .link.strong{text-align:left}
+.apill{display:inline-block;font-size:11px;padding:2px 8px;border-radius:2px;background:#eceff1;color:#607d8b}
+.apill.ok{background:#e8f5e9;color:#2e7d32;border:1px solid #c8e6c9}
+.apill.no{background:#ffebee;color:#c62828}
+.apill.wait{background:#fff8e1;color:#f57f17}
+.apvdetail{background:#fafcfd;border-top:1px solid #e4eaee;padding:6px 16px 10px 56px}
+.apvline{display:flex;gap:16px;align-items:baseline;font-size:12px;padding:4px 0;border-bottom:1px dotted #e4eaee}
+.apvline>span:first-child{width:110px;flex:none}
+button.outline{background:#fff;border:1px solid #03a9f4;color:#03a9f4;text-transform:uppercase;font-size:12px;padding:0 14px;height:34px}
+button.outline.danger{border-color:#e57373;color:#c62828}
+button.outline.small{height:26px;font-size:11px;text-transform:none;border-color:#ccd5db;color:#555}
+.divider{display:flex;align-items:center;gap:12px;margin:6px 0}
+.divider::before,.divider::after{content:"";flex:1;border-top:1px solid #dde4e8}
+.apvrow .link.strong{color:#333;font-weight:400;text-decoration:none}.apvrow .link.strong:hover{color:#03a9f4}

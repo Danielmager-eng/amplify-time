@@ -699,3 +699,34 @@ test("reminders: admins set rules, bad rules are refused, and people under capac
     outbox.fetch = real;
   }
 });
+
+test("approvals: weekly totals follow who may see them, and reminders go to the right people", async () => {
+  const { outbox } = await import("../src/notify.mts");
+  const real = outbox.fetch, mail = [];
+  try {
+    outbox.fetch = async (url, init) => { if (url.includes("resend")) mail.push(JSON.parse(init.body)); return Response.json({}); };
+    const body = entry(1);
+    await call(RUTH, "POST", "entries", body);
+    const week = weekOf(localDay(body.start, 0));
+    const today = new Date().toISOString().slice(0, 10);
+    const all = (await call(DANIEL, "GET", `weektotals?from=${week}&to=${today}`))[1];
+    assert.deepEqual(all.find((t) => t.user_id === ids[RUTH]), { user_id: ids[RUTH], week, seconds: 1200 });
+    assert.ok((await call(JAMES, "GET", `weektotals?from=${week}&to=${today}`))[1].every((t) => t.user_id === ids[JAMES])); // only their own
+    assert.equal(await status(DANIEL, "GET", "weektotals?from=bad&to=x"), 400);
+    // nothing set up yet, then email set up
+    assert.equal(await status(DANIEL, "POST", "remind", { kind: "submit", user_ids: [ids[RUTH]], weeks: [week] }), 400);
+    await call(AVI, "PUT", "notify", { resend: "re_test_9999" });
+    await call(AVI, "PUT", "notify", { config: { zone: "UTC", from: "Time <time@amplifyops.io>", kinds: {} } });
+    assert.equal(await status(JAMES, "POST", "remind", { kind: "submit", user_ids: [ids[RUTH]], weeks: [week] }), 400); // not his team
+    assert.equal(await status(DANIEL, "POST", "remind", { kind: "nag", user_ids: [ids[RUTH]], weeks: [week] }), 400);
+    assert.equal((await call(DANIEL, "POST", "remind", { kind: "submit", user_ids: [ids[RUTH]], weeks: [week] }))[1].emails, 1);
+    assert.deepEqual([mail.length, mail[0].to[0]], [1, emails[RUTH]]);
+    // remind to approve: with a group manager, only that manager hears; without one, the admins do
+    const group = (await call(DANIEL, "POST", "groups", { name: "Ops" }))[1].id;
+    await call(DANIEL, "PUT", `groups/${group}`, { user_ids: [ids[RUTH]], manager_ids: [ids[JAMES]] });
+    await call(DANIEL, "POST", "remind", { kind: "approve", user_ids: [ids[RUTH]], weeks: [week] });
+    assert.deepEqual(mail.slice(1).map((m) => m.to[0]), [emails[JAMES]]);
+  } finally {
+    outbox.fetch = real;
+  }
+});
