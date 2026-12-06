@@ -303,16 +303,25 @@ async function reports() {
   const usd = n => 'USD ' + n.toFixed(2);
   const today = iso(new Date()), now = new Date(), year = today.slice(0, 4);
   const monthSpan = n => [iso(new Date(now.getFullYear(), now.getMonth() + n, 1)), iso(new Date(now.getFullYear(), now.getMonth() + n + 1, 0))];
-  const ranges = { 'This week': [weekOf(today), addDays(weekOf(today), 6)], 'Last week': [addDays(weekOf(today), -7), addDays(weekOf(today), -1)],
-    'This month': monthSpan(0), 'Last month': monthSpan(-1), 'This year': [`${year}-01-01`, `${year}-12-31`] };
+  const ranges = { Today: [today, today], Yesterday: [addDays(today, -1), addDays(today, -1)],
+    'This week': [weekOf(today), addDays(weekOf(today), 6)], 'Last week': [addDays(weekOf(today), -7), addDays(weekOf(today), -1)],
+    'This month': monthSpan(0), 'Last month': monthSpan(-1), 'This year': [`${year}-01-01`, `${year}-12-31`],
+    'Last year': [`${year - 1}-01-01`, `${year - 1}-12-31`] };
   const current = Object.keys(ranges).find(k => ranges[k][0] === filters.from && ranges[k][1] === filters.to) || '';
   const step = n => () => { shiftRange(n); return render(); };
   const chosen = [['user', data.users], ['group', data.groups], ['client', data.clients], ['project', data.projects], ['tag', data.tags]]
     .map(([k, list]) => list.find(x => x.id == filters[k])?.name).filter(Boolean);
   // Dates move straight away (as in Clockify); the other filters wait for "Apply filter".
-  const dates = el('div', { className: 'bar range noprint' },
-    select(Object.keys(ranges).map(k => [k, k]), current, v => { if (v) [filters.from, filters.to] = ranges[v]; return render(); }, 'Custom range'),
-    button('‹', step(-1)), date('from'), 'to', date('to'), button('›', step(1)));
+  // One box showing the range ("This month" or "Dec 1, 2026 - Dec 5, 2026"); click it for quick ranges or exact dates.
+  const nice = d => new Date(d + 'T12:00').toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
+  const dates = el('div', { className: 'range noprint' },
+    el('details', { className: 'datepick' },
+      el('summary', {}, el('span', { className: 'cal' }), current || (filters.from === filters.to ? nice(filters.from) : `${nice(filters.from)} - ${nice(filters.to)}`)),
+      el('div', { className: 'datebody' },
+        el('div', { className: 'presets' }, Object.keys(ranges).map(k =>
+          button(k, () => { [filters.from, filters.to] = ranges[k]; return render(); }, k === current ? 'on' : ''))),
+        el('div', { className: 'custom' }, el('div', { className: 'muted' }, 'Custom range'), date('from'), date('to')))),
+    button('‹', step(-1), 'stepper'), button('›', step(1), 'stepper'));
   const staged = pending ?? Object.fromEntries(FILTER_KEYS.map(k => [k, filters[k]]));
   const waiting = () => FILTER_KEYS.some(k => staged[k] !== filters[k]);
   const applyBtn = button('Apply filter', () => { Object.assign(filters, staged); pending = null; savedId = ''; return render(); }, 'apply');
@@ -389,15 +398,17 @@ async function reports() {
       savedId = ''; saveForm.name = '';
       return refresh();
     }, 'link') : null);
-  const totals = el('div', { className: 'bar head totals' },
-    el('span', {}, 'Total: ', el('b', {}, duration(sum(entries))), '   Billable: ', el('b', {}, duration(sum(entries.filter(e => e.billable))))),
+  const figure = (label, value, cls = '') => el('span', { className: 'fig ' + cls }, el('small', {}, label + ':'), value);
+  const totals = el('div', { className: 'totals' },
+    figure('Total', duration(sum(entries)), 'lead'), figure('Billable', duration(sum(entries.filter(e => e.billable)))),
     money ? (() => { // what was earned, what it cost in people's time, and what is left
       const earned = entries.reduce((t, e) => t + e.amount, 0), spent = entries.reduce((t, e) => t + e.cost, 0);
-      return el('span', {}, `Amount: ${usd(earned)}   Cost: ${usd(spent)}   Profit: `, el('b', {}, usd(earned - spent)),
-        earned ? ` (${Math.round((earned - spent) / earned * 100) || 0}% margin)` : '');
+      return [figure('Amount', usd(earned)), figure('Cost', usd(spent)),
+        figure('Profit', usd(earned - spent) + (earned ? ` (${Math.round((earned - spent) / earned * 100) || 0}%)` : ''), earned - spent < 0 ? 'neg' : '')];
     })() : null,
     el('span', { className: 'spacer' }),
-    el('span', { className: 'noprint' }, check('Rounding (up to 15 min)', filters.round, set('round'))));
+    el('label', { className: 'switch noprint' }, el('input', { type: 'checkbox', checked: filters.round, onchange: guard(e => set('round')(e.target.checked)) }),
+      el('span', { className: 'knob' }), 'Rounding'));
 
   const days = [];
   for (let d = filters.from; d <= filters.to && days.length < 92; d = addDays(d, 1)) days.push(d);
