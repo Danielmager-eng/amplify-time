@@ -572,6 +572,7 @@ async function dashboard() {
   return [el('div', { className: 'stats' }, stat('Today', entries.filter(e => e.day === today)),
     stat('This week', entries.filter(e => e.day >= weekOf(today))), stat('This month', thisMonth),
     stat('Billable this month', thisMonth.filter(e => e.billable))),
+    utilizationCard(entries, today, month),
     retainerPace(thisMonth),
     weekByPerson(entries.filter(e => e.day >= weekOf(today))),
     breakdown('This month by project', 'project'), data.users.length > 1 ? breakdown('This month by person', 'user') : null];
@@ -599,6 +600,60 @@ function retainerPace(thisMonth) {
         el('div', { style: `width:${Math.min(100, r.used / r.sold * 100)}%;${r.used > r.sold ? 'background:#c62828' : ''}` })),
       el('span', { className: 'time' }, `${r.used.toFixed(1)}h of ${r.sold}h`),
       el('span', { className: 'muted small', style: 'min-width:150px;text-align:right' }, `heading for ${r.ending.toFixed(1)}h`))));
+}
+// Utilization: billable hours against each person's available hours, next to the team target.
+// Available hours = weekly hours / 5 for each workday (Monday to Friday) so far. The team line adds everyone up.
+let utilPeriod = 'month';
+function utilizationCard(entries, today, month) {
+  const u = data.utilization || { target: 75, hours: 40, weekly: {} };
+  const from = utilPeriod === 'week' ? weekOf(today) : month;
+  const list = entries.filter(e => e.day >= from && e.end !== null);
+  const days = workdays(from, today);
+  const people = data.users.filter(p => p.active && (isAdmin() || p.id === data.me.id || data.team.includes(p.id)));
+  const weekly = p => u.weekly[p.id] ?? u.hours;
+  const rows = people.map(p => {
+    const mine = list.filter(e => e.user_id === p.id);
+    const tracked = sum(mine) / 3600, billable = sum(mine.filter(e => e.billable)) / 3600;
+    const capacity = weekly(p) / 5 * days;
+    const util = capacity ? billable / capacity * 100 : null, load = capacity ? tracked / capacity * 100 : null;
+    const [label, cls] = util === null ? ['Not counted', 'pill off']
+      : load > 110 ? ['Overloaded', 'pill over'] : util < u.target - 10 ? ['Has room', 'pill room'] : util > u.target + 15 ? ['Stretched', 'pill hot'] : ['On target', 'pill'];
+    return { p, tracked, billable, capacity, util, load, label, cls };
+  }).sort((a, b) => (b.util ?? -1) - (a.util ?? -1));
+  const counted = rows.filter(r => r.capacity);
+  const cap = counted.reduce((n, r) => n + r.capacity, 0), bill = counted.reduce((n, r) => n + r.billable, 0);
+  const tracked = counted.reduce((n, r) => n + r.tracked, 0);
+  const team = cap ? bill / cap * 100 : 0;
+  // a bar from 0 to 120%, with a line where the target sits
+  const meter = (pct, big) => el('div', { className: 'umeter' + (big ? ' big' : '') },
+    el('div', { className: 'ufill' + (pct >= u.target ? ' good' : ''), style: `width:${Math.min(100, pct / 1.2)}%` }),
+    el('div', { className: 'utarget', style: `left:${u.target / 1.2}%`, title: `Target ${u.target}%` }));
+  const save = body => async () => { data.utilization = await api('PUT', 'utilization', body); return render(); };
+  const numberBox = (value, set, title, width = 56, placeholder = '') => el('input', { type: 'number', min: 0, step: 'any', value, title, placeholder, style: `width:${width}px`,
+    onchange: guard(e => set(e.target.value)) });
+  const head = el('div', { className: 'utop' },
+    el('div', { className: 'ubig' }, el('small', {}, 'Team utilization'), el('b', {}, cap ? `${team.toFixed(0)}%` : '-'),
+      el('span', { className: 'muted small' }, `target ${u.target}%`)),
+    el('div', { className: 'umid' }, meter(team, true),
+      el('div', { className: 'muted small' }, `${bill.toFixed(1)}h billable of ${cap.toFixed(0)}h available  ·  ${tracked.toFixed(1)}h tracked  ·  ${days} workday${days === 1 ? '' : 's'}`)),
+    isAdmin() ? el('div', { className: 'uset' },
+      el('label', {}, 'Target', numberBox(u.target, v => save({ target: v })(), 'Team billable target (%)'), '%'),
+      el('label', {}, 'Standard week', numberBox(u.hours, v => save({ hours: v })(), 'Hours a week for anyone without their own'), 'h')) : null);
+  return card(el('div', { className: 'bar head' }, el('span', {}, 'Utilization'),
+      el('span', { className: 'seg' }, ['week', 'month'].map(k => button(k === 'week' ? 'This week' : 'This month', () => { utilPeriod = k; return render(); }, utilPeriod === k ? 'on' : '')))),
+    head,
+    el('div', { className: 'urows' },
+      el('div', { className: 'urow uhead' }, el('span', {}, 'Person'), el('span', {}, 'Week'), el('span', {}, 'Tracked'), el('span', {}, 'Billable'),
+        el('span', {}, 'Utilization'), el('span', {}, '')),
+      rows.map(r => el('div', { className: 'urow' },
+        el('span', {}, r.p.name),
+        isAdmin() ? el('span', {}, numberBox(u.weekly[r.p.id] ?? '', v => save({ user_id: r.p.id, weekly: v })(), `${r.p.name}: hours a week (blank = standard ${u.hours}h)`, 52, String(u.hours)),
+          el('span', { className: 'muted small' }, 'h')) : el('span', {}, `${weekly(r.p)}h`),
+        el('span', { className: 'time' }, `${r.tracked.toFixed(1)}h`),
+        el('span', { className: 'time' }, `${r.billable.toFixed(1)}h`),
+        el('span', { className: 'ucell' }, r.util === null ? '-' : [meter(r.util), el('span', { className: 'time' }, `${r.util.toFixed(0)}%`)]),
+        el('span', {}, el('span', { className: r.cls, title: r.load === null ? '' : `${r.load.toFixed(0)}% of available hours tracked` }, r.label))))),
+    el('div', { className: 'note' }, 'Utilization is billable hours divided by available hours so far. Has room: more than 10 points under target. Overloaded: more than 110% of available hours tracked. Set someone’s week to 0 to leave them out of the team total.'));
 }
 // For anyone who sees other people's time: who has logged what this week, with the people who have logged nothing on top.
 function weekByPerson(week) {
@@ -809,14 +864,38 @@ function nameList(title, path, items) {
     shown.length ? shown.map(i => {
       const off = !live(path, [i]).length;
       const change = body => async () => { await api('PUT', `${path}/${i.id}`, body); await refresh(); };
-      return el('div', { className: 'erow' }, el('div', { className: 'ewhat' + (off ? ' muted' : '') }, i.name, off ? ' (archived)' : '',
+      const isClient = path === 'clients';
+      const pick = el('input', { type: 'file', accept: 'image/png,image/jpeg,image/webp,image/gif,image/svg+xml', style: 'display:none',
+        onchange: guard(async e => { const f = e.target.files[0]; if (!f) return; await api('PUT', `logos/${i.id}`, { data: await logoData(f) }); say('Logo saved.', true); await render(); }) });
+      return el('div', { className: 'erow' }, el('div', { className: 'ewhat' + (off ? ' muted' : '') }, isClient ? el('span', { className: 'logobox' }, logoImg(i.id, '')) : null, i.name, off ? ' (archived)' : '',
           el('span', { className: 'idtag', title: 'Permanent ID (also in exports)' }, `ID ${i.id}`)),
         el('div', { className: 'lact' },
+          isClient ? pick : null,
+          isClient ? button(logos?.get(i.id) ? 'Change logo' : 'Add logo', () => pick.click(), 'link') : null,
+          isClient && logos?.get(i.id) ? button('Remove logo', async () => { if (!confirm(`Remove the logo of ${i.name}?`)) return; await api('DELETE', `logos/${i.id}`); await render(); }, 'link') : null,
           button('Rename', async () => { const next = prompt('New name', i.name); if (next) await change({ name: next })(); }, 'link'),
           button(off ? 'Restore' : 'Archive', change({ archived: !off }), 'link')));
     }) : el('div', { className: 'note' }, listView.q ? `No ${title.toLowerCase()} match “${listView.q}”.` : `No ${listView.show === 'archived' ? 'archived ' : ''}${title.toLowerCase()}.`))];
 }
+// Client logos. Pictures other than SVG are shrunk to at most 600x240 before saving.
+async function logoData(file) {
+  if (!['image/png', 'image/jpeg', 'image/webp', 'image/gif', 'image/svg+xml'].includes(file.type)) throw new Error("Use a PNG, JPG, WebP, GIF or SVG picture.");
+  const url = await new Promise((ok, fail) => { const f = new FileReader(); f.onload = () => ok(f.result); f.onerror = fail; f.readAsDataURL(file); });
+  if (file.type === "image/svg+xml") return url;
+  const img = await new Promise((ok, fail) => { const i = new Image(); i.onload = () => ok(i); i.onerror = () => fail(new Error("That picture could not be read.")); i.src = url; });
+  const scale = Math.min(1, 600 / img.width, 240 / img.height);
+  const c = el("canvas", { width: Math.round(img.width * scale), height: Math.round(img.height * scale) });
+  c.getContext("2d").drawImage(img, 0, 0, c.width, c.height);
+  return c.toDataURL("image/png");
+}
+let logos = null; // client id -> picture, loaded when a screen needs it
+async function loadLogos(again) {
+  if (!logos || again) logos = new Map((await api("GET", "logos").catch(() => [])).map(l => [l.client_id, l.data])); // none in the Python build
+  return logos;
+}
+const logoImg = (id, cls) => logos?.get(id) ? el("img", { src: logos.get(id), className: cls, alt: "" }) : null;
 async function clientsScreen() {
+  await loadLogos(true);
   const options = (title, field) => {
     let name = '';
     return card(el('div', { className: 'bar head' }, `${title} choices (for time entries)`),
@@ -1376,6 +1455,7 @@ async function retainers() {
 // ---------- Client report: one client's month, ready to print or save as PDF and send ----------
 let crep = { client: '', month: '', details: true, names: true, money: false };
 async function clientReport() {
+  await loadLogos();
   crep.month ||= iso(new Date()).slice(0, 7);
   const clients = data.clients.filter(c => data.projects.some(p => p.client_id === c.id));
   if (!clients.some(c => String(c.id) === crep.client)) crep.client = String(clients[0]?.id ?? '');
@@ -1411,7 +1491,7 @@ async function clientReport() {
   const doc = el('div', { className: 'clientreport' },
     el('div', { className: 'crhead' }, el('span', { className: 'crbrand' }, 'AmplifyOps'), el('span', {}, 'Monthly time report')),
     el('div', { className: 'crbody' },
-      el('h1', {}, client.name),
+      el('div', { className: 'crtitle' }, el('h1', {}, client.name), logoImg(client.id, 'crlogo')),
       el('div', { className: 'crsub' }, `${monthName(crep.month)}  (${short(first)} to ${short(last)})`),
       el('div', { className: 'crstats' },
         el('div', {}, el('small', {}, 'Total hours'), el('b', {}, hrs(total))),

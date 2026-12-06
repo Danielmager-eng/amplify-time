@@ -49,8 +49,12 @@ with any difference of a minute or more flagged.
   an optional entry list), branded, ready for "Print / save as PDF".
 - **IDs.** Every person, client, project, task, tag, group and entry has a permanent ID. Exports carry the IDs after
   Clockify's columns, and Export > "IDs and names" lists every ID with its name.
+- **Client logos.** Add one per client on the Clients screen (PNG, JPG, WebP, GIF or SVG, under 300 KB; pictures
+  are shrunk before saving). The logo shows on the Clients list and on that client's report.
+- **Utilization.** On the Dashboard: billable hours against available hours for each person, rolled up to a team
+  total next to the team target. Admins set the target, the standard week, and anyone's own weekly hours.
 
-Rates over time and the ID columns in exports are in the Netlify build only.
+Rates over time, the ID columns in exports, logos and utilization settings are in the Netlify build only.
 
 ## Notifications (Netlify build only)
 

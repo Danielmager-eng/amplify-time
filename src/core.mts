@@ -718,6 +718,12 @@ async function importCsv(db: Db, user: any, body: any) {
   return { added, seconds: secondsAdded, duplicates, skipped, committed, new_projects: newProjects, approved_weeks: approved };
 }
 
+// ---------- utilization: a team billable target and each person's weekly hours ----------
+async function utilization(db: Db) {
+  const saved = (await db.one("select value from settings where key='utilization'"))?.value;
+  return { target: 75, hours: 40, weekly: {} as Record<string, number>, ...(saved ? JSON.parse(saved) : {}) };
+}
+
 // ---------- everything the screens need at start ----------
 async function bootstrap(db: Db, user: any) {
   const projects = await visibleProjects(db, user);
@@ -774,6 +780,7 @@ async function bootstrap(db: Db, user: any) {
     }
     data.project_seconds = hours;
   }
+  data.utilization = await utilization(db);
   if (user.can_rates) {
     data.rates = await db.rows("select * from rates");
     data.rate_history = await db.rows("select * from rate_history order by user_id, from_day desc");
@@ -818,6 +825,47 @@ async function api(db: Db, user: any, method: string, parts: string[], q: any, b
         : "delete from archived where kind=? and id=?", name, ident);
     }
     return {};
+  }
+  // Client logos: anyone may see the logos of clients they can see; only owners and admins change them.
+  if (route === "GET logos") {
+    const seen = new Set((await visibleProjects(db, user)).map((p: any) => p.client_id));
+    return (await db.rows("select client_id, data from client_logos")).filter((l) => isAdmin(user) || seen.has(l.client_id));
+  }
+  if ((route === "PUT logos" || route === "DELETE logos") && ident) {
+    needAdmin(user);
+    const client = await db.one("select name from clients where id=?", ident);
+    if (!client) throw bad();
+    if (route === "DELETE logos") {
+      await db.run("delete from client_logos where client_id=?", ident);
+      await log(db, user, `Removed the logo of client ${client.name}`);
+      return {};
+    }
+    const data = String(body.data || "");
+    // pictures only, as base64; an SVG shown through an <img> tag cannot run scripts
+    if (!/^data:image\/(png|jpeg|webp|gif|svg\+xml);base64,[A-Za-z0-9+/]+=*$/.test(data)) throw new Fail(400, "Use a PNG, JPG, WebP, GIF or SVG picture.");
+    if (data.length > 400_000) throw new Fail(400, "That logo is too large. Use a picture under 300 KB.");
+    await db.run("insert into client_logos(client_id,data) values(?,?) on conflict(client_id) do update set data=excluded.data", ident, data);
+    await log(db, user, `Changed the logo of client ${client.name}`);
+    return {};
+  }
+  if (route === "PUT utilization") { // team target %, standard weekly hours, and each person's own weekly hours
+    needAdmin(user);
+    const u = await utilization(db);
+    const num = (v: any, max: number) => {
+      const n = Number(v);
+      if (v === "" || !Number.isFinite(n) || n < 0 || n > max) throw bad();
+      return n;
+    };
+    if (has(body, "target")) u.target = num(body.target, 100);
+    if (has(body, "hours")) u.hours = num(body.hours, 80);
+    if (has(body, "user_id")) {
+      const who = String(int(body.user_id));
+      if (body.weekly === null || body.weekly === "") delete u.weekly[who];
+      else u.weekly[who] = num(body.weekly, 80);
+    }
+    await db.run("insert into settings(key,value) values('utilization',?) on conflict(key) do update set value=excluded.value", JSON.stringify(u));
+    await log(db, user, "Changed utilization targets", has(body, "user_id") ? int(body.user_id) : null);
+    return u;
   }
   if (route === "POST options") {
     needAdmin(user);
@@ -960,7 +1008,7 @@ export async function handleRequest(pool: any, req: Request, email: string | nul
       // Browsers will not let another website send this header, so a request carrying it came from our own pages.
       if (req.headers.get("x-app") !== "1") throw new Fail(403, "Missing app header.");
       const text = await req.text();
-      const limit = parts[0] === "import" ? 5_000_000 : parts[0] === "export.xlsx" ? 1_000_000 : 100_000;
+      const limit = parts[0] === "import" ? 5_000_000 : parts[0] === "export.xlsx" ? 1_000_000 : parts[0] === "logos" ? 450_000 : 100_000;
       if (new TextEncoder().encode(text).length > limit) throw new Fail(413, "Too large.");
       try {
         body = text ? JSON.parse(text) : {};

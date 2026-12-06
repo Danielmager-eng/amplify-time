@@ -595,3 +595,33 @@ test("notifications go where the settings say, once, and never leak the keys", a
     outbox.fetch = real;
   }
 });
+
+test("client logos: admins set them, people see only their own clients' logos, and only pictures are taken", async () => {
+  const boot = (await call(RUTH, "GET", "bootstrap"))[1];
+  const client = boot.projects[0].client_id;
+  const png = "data:image/png;base64,iVBORw0KGgo=";
+  assert.equal(await status(RUTH, "PUT", `logos/${client}`, { data: png }), 403);
+  assert.equal(await status(DANIEL, "PUT", `logos/${client}`, { data: "data:text/html;base64,PHNjcmlwdD4=" }), 400);
+  assert.equal(await status(DANIEL, "PUT", `logos/${client}`, { data: "javascript:alert(1)" }), 400);
+  assert.equal(await status(DANIEL, "PUT", `logos/${client}`, { data: "data:image/png;base64," + "A".repeat(400_000) }), 400);
+  assert.equal(await status(DANIEL, "PUT", `logos/${client}`, { data: "data:image/png;base64," + "A".repeat(300_000) }), 200);
+  assert.equal(await status(DANIEL, "PUT", `logos/${client}`, { data: png }), 200);
+  assert.deepEqual((await call(RUTH, "GET", "logos"))[1], [{ client_id: client, data: png }]);
+  const other = (await call(DANIEL, "POST", "clients", { name: "Hidden client" }))[1].id;
+  await call(DANIEL, "PUT", `logos/${other}`, { data: png });
+  assert.equal((await call(RUTH, "GET", "logos"))[1].length, 1); // not a client of hers
+  assert.equal((await call(DANIEL, "GET", "logos"))[1].length, 2);
+  assert.equal(await status(DANIEL, "DELETE", `logos/${client}`), 200);
+  assert.equal((await call(DANIEL, "GET", "logos"))[1].length, 1);
+});
+
+test("utilization targets: everyone reads them, only admins change them, bad numbers are refused", async () => {
+  assert.deepEqual((await call(RUTH, "GET", "bootstrap"))[1].utilization, { target: 75, hours: 40, weekly: {} });
+  assert.equal(await status(RUTH, "PUT", "utilization", { target: 50 }), 403);
+  for (const target of [-1, 101, "", "abc"]) assert.equal(await status(DANIEL, "PUT", "utilization", { target }), 400);
+  assert.equal(await status(DANIEL, "PUT", "utilization", { target: 80, hours: 37.5 }), 200);
+  await call(DANIEL, "PUT", "utilization", { user_id: ids[RUTH], weekly: 20 });
+  assert.deepEqual((await call(RUTH, "GET", "bootstrap"))[1].utilization, { target: 80, hours: 37.5, weekly: { [ids[RUTH]]: 20 } });
+  await call(DANIEL, "PUT", "utilization", { user_id: ids[RUTH], weekly: "" }); // back to the standard week
+  assert.deepEqual((await call(DANIEL, "GET", "bootstrap"))[1].utilization.weekly, {});
+});
