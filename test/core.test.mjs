@@ -426,11 +426,13 @@ test("Clockify sync brings entries in once, matches imported ones, and sends new
     const count = async () => (await call(RUTH, "GET", "entries"))[1].length;
     const before = await count();
     await call(RUTH, "POST", "entries", { description: "Moved later in Clockify", project_id: project, tag_ids: [tag], start: t0 + 40000, end: t0 + 43600, tz: 0 });
-    theirs.push({ id: "c4", description: "Moved later in Clockify", billable: true, timeInterval: { start: iso(t0 + 40600), end: iso(t0 + 42400) } });
+    theirs.push({ id: "c4", description: "Moved later in Clockify", billable: true, timeInterval: { start: iso(t0 + 40600), end: iso(t0 + 42400) },
+      customFieldValues: [{ name: "ONE | Requester", value: "ONS" }, { name: "ONE | Delivery Area", value: "Marketing Operations" }] });
     [code, r] = await call(AVI, "POST", "clockify", { days: 7 });
     assert.deepEqual([r.pulled, r.matched, r.updated], [0, 1, 1]);
     assert.equal(await count(), before + 1);
-    assert.equal((await call(RUTH, "GET", "entries"))[1].find((e) => e.description === "Moved later in Clockify").seconds, 1800);
+    const moved = (await call(RUTH, "GET", "entries"))[1].find((e) => e.description === "Moved later in Clockify");
+    assert.deepEqual([moved.seconds, moved.requester, moved.area], [1800, "ONS", "Marketing Operations"]); // custom fields come across too
     // A leftover exact copy of an entry that is already linked is removed
     theirs.push({ id: "c5", description: "Weekly sync", billable: true, timeInterval: { start: iso(t0 + 50000), end: iso(t0 + 51800) } });
     await call(AVI, "POST", "clockify", { days: 7 });

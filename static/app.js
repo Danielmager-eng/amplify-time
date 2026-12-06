@@ -1099,11 +1099,45 @@ const screens = { tracker: ['Time tracker', tracker], calendar: ['Calendar', cal
   hubspot: ['HubSpot', hubspotScreen, () => isAdmin() && data.hubspot !== undefined],
   audit: ['Audit log', audit, isAdmin] };
 
+const SECTION = { dashboard: 'Analyze', reports: 'Analyze', approvals: 'Manage', projects: 'Manage', team: 'Manage', lists: 'Manage',
+  importer: 'Settings', clockify: 'Settings', notify: 'Settings', hubspot: 'Settings', audit: 'Settings' };
+// Simple line icons (16x16), drawn for this app.
+const svg = body => `<svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round">${body}</svg>`;
+const ICONS = {
+  tracker: svg('<circle cx="8" cy="8" r="6.2"/><path d="M8 4.5V8l2.5 1.5"/>'),
+  calendar: svg('<rect x="2" y="3" width="12" height="11" rx="1"/><path d="M2 6.5h12M5 1.8v2.4M11 1.8v2.4M5 9h1M7.5 9h1M10 9h1M5 11.5h1M7.5 11.5h1"/>'),
+  dashboard: svg('<rect x="2" y="2" width="5" height="6"/><rect x="9" y="2" width="5" height="3.5"/><rect x="2" y="10" width="5" height="4"/><rect x="9" y="7.5" width="5" height="6.5"/>'),
+  reports: svg('<path d="M2 14h12"/><rect x="3" y="8" width="2" height="5"/><rect x="7" y="4" width="2" height="9"/><rect x="11" y="10" width="2" height="3"/>'),
+  approvals: svg('<rect x="2.5" y="2" width="9" height="12" rx="1"/><path d="M5 5.5h4M5 8h3"/><circle cx="11.5" cy="11.5" r="2.5"/><path d="M10.4 11.5l.8.8 1.4-1.5"/>'),
+  projects: svg('<path d="M3.5 1.8h6l3 3v9.4h-9z"/><path d="M9.5 1.8v3h3M5.5 8h5M5.5 10.5h5"/>'),
+  team: svg('<circle cx="6" cy="5.5" r="2.3"/><path d="M1.8 13.5c.4-2.4 2.1-3.7 4.2-3.7s3.8 1.3 4.2 3.7"/><circle cx="11.3" cy="6" r="1.8"/><path d="M11.5 9.6c1.5.1 2.5 1.2 2.8 3"/>'),
+  lists: svg('<path d="M2 3v4.5l6.5 6.5 5-5L7 2.5H2.5z"/><circle cx="5" cy="5.5" r="1"/>'),
+  importer: svg('<path d="M8 2v8M4.8 7l3.2 3.2L11.2 7M2.5 11v2.5h11V11"/>'),
+  clockify: svg('<path d="M13.5 6A5.8 5.8 0 0 0 3 4.5M2.5 10a5.8 5.8 0 0 0 10.5 1.5"/><path d="M3 1.8v2.9h2.9M13 14.2v-2.9h-2.9"/>'),
+  notify: svg('<path d="M4 11V7a4 4 0 0 1 8 0v4l1.3 1.5H2.7z"/><path d="M6.6 14a1.5 1.5 0 0 0 2.8 0"/>'),
+  hubspot: svg('<circle cx="10.5" cy="9.5" r="2.5"/><circle cx="3.5" cy="4" r="1.5"/><path d="M4.7 5l3.8 3M10.5 7V3.5"/><circle cx="10.5" cy="2.8" r=".8"/>'),
+  audit: svg('<path d="M3.5 1.8h9v12.4h-9z"/><path d="M5.5 5h5M5.5 7.5h5M5.5 10h3"/>'),
+};
+
 let drawing = 0;
 async function render() {
   const turn = ++drawing;
-  $('nav').replaceChildren(...Object.entries(screens).filter(([, s]) => !s[2] || s[2]()).map(([key, s]) =>
-    button(s[0], () => { view = key; editing = null; projectForm = null; notifyForm = null; pending = null; cal.form = null; return render(); }, key === view ? 'on' : '')));
+  // Left menu in groups, each item with a small line icon, as in Clockify.
+  const waitingWeeks = (data.weeks || []).filter(w => w.status === 'submitted' && w.user_id !== data.me.id).length;
+  let lastSection = null;
+  const items = [];
+  for (const [key, s] of Object.entries(screens)) {
+    if (s[2] && !s[2]()) continue;
+    const section = SECTION[key] || '';
+    if (section !== lastSection && section) items.push(el('div', { className: 'navsection' }, section));
+    lastSection = section;
+    const icon = el('span', { className: 'navicon' });
+    icon.innerHTML = ICONS[key] || ''; // fixed drawings from this file, never typed text
+    items.push(el('button', { type: 'button', className: key === view ? 'on' : '', title: s[0],
+      onclick: guard(() => { view = key; editing = null; projectForm = null; notifyForm = null; pending = null; cal.form = null; return render(); }) },
+      icon, el('span', {}, s[0]), key === 'approvals' && waitingWeeks ? el('span', { className: 'navdot', title: `${waitingWeeks} waiting` }) : null));
+  }
+  $('nav').replaceChildren(...items);
   $('who').replaceChildren(`${data.me.name} (${data.me.role}) `, button(hosted() ? 'Sign out' : 'Switch user', async () => {
     if (hosted()) await window.auth.logout(); else await api('POST', 'logout', {});
     await signIn();
@@ -1111,7 +1145,7 @@ async function render() {
   document.body.classList.add('busy'); // a thin moving bar under the header while a screen loads
   try {
     const content = await screens[view][1]();
-    if (turn === drawing) $('main').replaceChildren(...content.filter(Boolean));
+    if (turn === drawing) $('main').replaceChildren(el('h1', { className: 'pagetitle' }, screens[view][0]), ...content.filter(Boolean));
   } finally {
     if (turn === drawing) document.body.classList.remove('busy');
   }

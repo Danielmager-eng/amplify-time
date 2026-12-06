@@ -151,7 +151,7 @@ export async function sync(db: Db, days: number, push: boolean) {
   // ---- pull: Clockify -> here. Clockify is the master: what it holds is what ends up here, one for one. ----
   const since = Math.floor(from.getTime() / 1000);
   const local = await db.rows(
-    `select e.id,e.user_id,e.start,e."end",e.description,e.project_id,e.task_id,e.billable,e.clockify_id,e.day,
+    `select e.id,e.user_id,e.start,e."end",e.description,e.project_id,e.task_id,e.billable,e.clockify_id,e.day,e.requester,e.area,
        coalesce((select string_agg(x.tag_id::text, ',' order by x.tag_id) from entry_tags x where x.entry_id=e.id),'') tags
      from entries e where e."end" is not null and e.start>=?`, since - 86400);
   const linked = new Map(local.filter((e) => e.clockify_id).map((e) => [e.clockify_id, e]));
@@ -191,16 +191,25 @@ export async function sync(db: Db, days: number, push: boolean) {
       tagIds.push(tags.get(lower(tagName))!);
     }
     const tz = offsetAt(zone, start * 1000);
+    // Clockify custom fields "… | Requester" and "… | Delivery Area". Left as they are when Clockify sends no custom fields.
+    const custom = (re: RegExp) => {
+      if (!Array.isArray(t.customFieldValues)) return undefined;
+      const v = t.customFieldValues.find((c: any) => re.test(String(c?.name ?? "")))?.value;
+      return (Array.isArray(v) ? v.join(", ") : String(v ?? "")).trim().slice(0, 200);
+    };
     return { owner, start, end, description: String(t.description ?? "").slice(0, 500), project, task, billable: t.billable ? 1 : 0,
+      requester: custom(/requester/i), area: custom(/delivery area/i),
       tz, day: localDay(start, tz), tagIds: [...new Set(tagIds)].sort((x, y) => x - y) };
   };
   // Brings one entry here into line with Clockify. Returns true when something had to change.
   const align = async (row: any, w: any) => {
     const same = row.user_id === w.owner && row.start === w.start && row.end === w.end && row.description === w.description
-      && row.project_id === w.project && row.task_id === w.task && row.billable === w.billable && row.tags === w.tagIds.join(",");
+      && row.project_id === w.project && row.task_id === w.task && row.billable === w.billable && row.tags === w.tagIds.join(",")
+      && (w.requester === undefined || (row.requester ?? "") === w.requester) && (w.area === undefined || (row.area ?? "") === w.area);
     if (same) return false;
-    await db.run(`update entries set user_id=?,start=?,"end"=?,description=?,project_id=?,task_id=?,billable=?,tz=?,day=? where id=?`,
-      w.owner, w.start, w.end, w.description, w.project, w.task, w.billable, w.tz, w.day, row.id);
+    await db.run(`update entries set user_id=?,start=?,"end"=?,description=?,project_id=?,task_id=?,billable=?,tz=?,day=?,
+      requester=coalesce(?,requester),area=coalesce(?,area) where id=?`,
+      w.owner, w.start, w.end, w.description, w.project, w.task, w.billable, w.tz, w.day, w.requester ?? null, w.area ?? null, row.id);
     await db.run("delete from entry_tags where entry_id=?", row.id);
     await bulk(db, "insert into entry_tags", w.tagIds.map((tag: number) => [row.id, tag]), "on conflict do nothing");
     return true;
@@ -222,7 +231,7 @@ export async function sync(db: Db, days: number, push: boolean) {
       seen.add(t.id);
       let row = linked.get(t.id);
       if (!row) { // linked, but too old to be in what was read above
-        row = await db.one(`select e.id,e.user_id,e.start,e."end",e.description,e.project_id,e.task_id,e.billable,
+        row = await db.one(`select e.id,e.user_id,e.start,e."end",e.description,e.project_id,e.task_id,e.billable,e.requester,e.area,
           coalesce((select string_agg(x.tag_id::text, ',' order by x.tag_id) from entry_tags x where x.entry_id=e.id),'') tags
           from entries e where e.clockify_id=?`, t.id);
       }
@@ -246,14 +255,14 @@ export async function sync(db: Db, days: number, push: boolean) {
       if (await align(row, w)) updated++;
       continue;
     }
-    fresh.push([w.owner, w.description, w.project, w.task, w.billable, w.start, w.end, w.tz, w.day, t.id]);
+    fresh.push([w.owner, w.description, w.project, w.task, w.billable, w.start, w.end, w.tz, w.day, t.id, w.requester ?? "", w.area ?? ""]);
     freshTags.push(w.tagIds);
   }
   for (let i = 0; i < adopt.length; i += 500) {
     const part = adopt.slice(i, i + 500);
     await db.run(`update entries e set clockify_id=v.cid from (values ${part.map(() => "(?::int,?)").join(",")}) v(id,cid) where e.id=v.id`, ...part.flat());
   }
-  const ids = await bulk(db, `insert into entries(user_id,description,project_id,task_id,billable,start,"end",tz,day,clockify_id)`, fresh, "returning id");
+  const ids = await bulk(db, `insert into entries(user_id,description,project_id,task_id,billable,start,"end",tz,day,clockify_id,requester,area)`, fresh, "returning id");
   await bulk(db, "insert into entry_tags", freshTags.flatMap((list, i) => list.map((tag) => [ids[i], tag])), "on conflict do nothing");
   // Entries here, for people in Clockify, that match nothing in Clockify. An exact copy of a Clockify entry (same person,
   // day, description and length) is a leftover duplicate and is removed; the rest are listed on the Clockify screen.

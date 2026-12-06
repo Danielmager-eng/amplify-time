@@ -264,3 +264,23 @@ button.apply.hot{background:#03a9f4;box-shadow:none}
 .datebox{position:relative;height:32px;display:flex;align-items:center;gap:8px;min-width:200px;padding:0 12px;background:#fff;border:1px solid #c6d2d9;font-size:12px;cursor:pointer}
 .datebox input{position:absolute;inset:0;opacity:0;cursor:pointer;height:auto;border:0}
 @media(max-width:799px){.calgutter{width:40px}.calday{font-size:9px}.calbody{height:70vh}}
+/* Left menu: grouped, with icons (Clockify-style) */
+.navicon{display:inline-flex;width:16px;height:16px;color:#5d6d78;flex:none}
+.navdot{width:5px;height:5px;border-radius:50%;background:#ff9800;margin-left:8px;flex:none}
+.navsection{font-size:10px;letter-spacing:.6px;text-transform:uppercase;color:#999;padding:16px 18px 6px}
+.pagetitle{font-size:20px;font-weight:400;color:#333;margin:4px 0 18px}
+@media(min-width:800px){
+  nav{width:200px;padding:6px 0;gap:0}
+  nav button{display:flex;align-items:center;gap:12px;height:auto;width:100%;padding:9px 18px;border:0;border-left:0;border-radius:0;
+    font-size:12px;text-transform:uppercase;letter-spacing:.2px;color:#333;font-weight:400;background:#fff}
+  nav button:hover{background:#f2f6f8}
+  nav button.on{background:#e4eaee;color:#333;font-weight:400;border-left:0}
+  nav button.on .navicon{color:#333}
+  main{margin-left:200px}
+}
+@media(max-width:799px){
+  .navsection,.navicon{display:none}
+  nav button{display:inline-flex;align-items:center;height:auto}
+  .pagetitle{font-size:17px;margin:2px 0 10px}
+}
+@media print{.pagetitle{display:none}}
