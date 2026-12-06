@@ -756,32 +756,45 @@ function groupsCard() {
         user_ids => api('PUT', `groups/${g.id}`, { user_ids })))));
 }
 
-async function lists() {
-  const block = (title, path, items) => {
-    let name = '';
-    return card(el('div', { className: 'bar head' }, title),
-      el('div', { className: 'bar' }, input('', v => name = v, { placeholder: `New ${title.slice(0, -1).toLowerCase()}` }),
-        button('Add', async () => { await api('POST', path, { name }); await refresh(); }, 'primary')),
-      items.map(i => {
-        const off = !live(path, [i]).length;
-        const change = body => async () => { await api('PUT', `${path}/${i.id}`, body); await refresh(); };
-        return el('div', { className: 'row' }, el('span', { className: off ? 'grow muted' : 'grow' }, i.name, off ? ' (archived)' : ''),
+// Clients and Tags: one screen each, laid out like Clockify's (show / search on the left, add on the right, then the list).
+const listView = { show: 'active', q: '' };
+function nameList(title, path, items) {
+  let name = '';
+  const one = title.slice(0, -1).toLowerCase();
+  const add = async () => { await api('POST', path, { name }); await refresh(); };
+  const shown = items.filter(i => {
+    const off = !live(path, [i]).length;
+    return (listView.show === 'all' || (listView.show === 'archived') === off) && i.name.toLowerCase().includes(listView.q.toLowerCase());
+  });
+  const top = el('div', { className: 'bar listtop' },
+    select([['active', 'Show active'], ['archived', 'Show archived'], ['all', 'Show all']], listView.show, v => { listView.show = v; return render(); }),
+    el('input', { type: 'search', className: 'search', placeholder: 'Search by name', value: listView.q,
+      oninput: e => { listView.q = e.target.value; clearTimeout(listView.t); listView.t = setTimeout(() => render().then(() => $('main').querySelector('.search')?.focus()), 250); } }),
+    el('span', { className: 'spacer' }),
+    enterKey(el('span', { className: 'addbox' }, input('', v => name = v, { placeholder: `Add new ${one}` }), button('Add', add, 'apply hot'))));
+  return [top, el('div', { className: 'card elist' },
+    el('div', { className: 'erow ehead' }, el('div', { className: 'ewhat' }, 'Name'), el('div', { className: 'lact' })),
+    shown.length ? shown.map(i => {
+      const off = !live(path, [i]).length;
+      const change = body => async () => { await api('PUT', `${path}/${i.id}`, body); await refresh(); };
+      return el('div', { className: 'erow' }, el('div', { className: 'ewhat' + (off ? ' muted' : '') }, i.name, off ? ' (archived)' : ''),
+        el('div', { className: 'lact' },
           button('Rename', async () => { const next = prompt('New name', i.name); if (next) await change({ name: next })(); }, 'link'),
-          button(off ? 'Restore' : 'Archive', change({ archived: !off }), 'link'));
-      }));
-  };
+          button(off ? 'Restore' : 'Archive', change({ archived: !off }), 'link')));
+    }) : el('div', { className: 'note' }, listView.q ? `No ${title.toLowerCase()} match “${listView.q}”.` : `No ${listView.show === 'archived' ? 'archived ' : ''}${title.toLowerCase()}.`))];
+}
+async function clientsScreen() {
   const options = (title, field) => {
     let name = '';
-    return card(el('div', { className: 'bar head' }, `${title} options`),
-      el('div', { className: 'bar' }, input('', v => name = v, { placeholder: `New ${title} option` }),
-        button('Add', async () => { await api('POST', 'options', { field, name }); await refresh(); })),
+    return card(el('div', { className: 'bar head' }, `${title} choices (for time entries)`),
+      enterKey(el('div', { className: 'bar' }, input('', v => name = v, { placeholder: `New ${title} choice` }),
+        button('Add', async () => { await api('POST', 'options', { field, name }); await refresh(); }))),
       data.options.filter(o => o.field === field).map(o => el('div', { className: 'row' }, el('span', { className: 'grow' }, o.name),
         button('Remove', async () => { await api('DELETE', 'options', o); await refresh(); }, 'link'))));
   };
-  return [block('Clients', 'clients', data.clients), block('Tags', 'tags', data.tags),
-    options('Requester', 'requester'), options('Delivery Area', 'area')];
+  return [...nameList('Clients', 'clients', data.clients), options('Requester', 'requester'), options('Delivery Area', 'area')];
 }
-
+async function tagsScreen() { return nameList('Tags', 'tags', data.tags); }
 const upload = { csv: '', day_first: false, result: null };
 async function importer() {
   const run = commit => async () => {
@@ -1093,13 +1106,13 @@ const span12 = e => e.end ? `${clock12(new Date(e.start * 1000))} - ${clock12(ne
 // third item: who sees the menu link (the server enforces access on its own)
 const screens = { tracker: ['Time tracker', tracker], calendar: ['Calendar', calendar], dashboard: ['Dashboard', dashboard], reports: ['Reports', reports],
   approvals: ['Approvals', approvals, () => isAdmin() || data.team.length], projects: ['Projects', projects],
-  team: ['Team', team, isAdmin], lists: ['Clients & tags', lists, isAdmin], importer: ['Import', importer, isAdmin],
+  team: ['Team', team, isAdmin], clients: ['Clients', clientsScreen, isAdmin], tags: ['Tags', tagsScreen, isAdmin], importer: ['Import', importer, isAdmin],
   clockify: ['Clockify', clockifyScreen, () => isAdmin() && data.clockify !== undefined],
   notify: ['Notifications', notifyScreen, () => isAdmin() && data.notify !== undefined],
   hubspot: ['HubSpot', hubspotScreen, () => isAdmin() && data.hubspot !== undefined],
   audit: ['Audit log', audit, isAdmin] };
 
-const SECTION = { dashboard: 'Analyze', reports: 'Analyze', approvals: 'Manage', projects: 'Manage', team: 'Manage', lists: 'Manage',
+const SECTION = { dashboard: 'Analyze', reports: 'Analyze', approvals: 'Manage', projects: 'Manage', team: 'Manage', clients: 'Manage', tags: 'Manage',
   importer: 'Settings', clockify: 'Settings', notify: 'Settings', hubspot: 'Settings', audit: 'Settings' };
 // Simple line icons (16x16), drawn for this app.
 const svg = body => `<svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round">${body}</svg>`;
@@ -1111,7 +1124,10 @@ const ICONS = {
   approvals: svg('<rect x="2.5" y="2" width="9" height="12" rx="1"/><path d="M5 5.5h4M5 8h3"/><circle cx="11.5" cy="11.5" r="2.5"/><path d="M10.4 11.5l.8.8 1.4-1.5"/>'),
   projects: svg('<path d="M3.5 1.8h6l3 3v9.4h-9z"/><path d="M9.5 1.8v3h3M5.5 8h5M5.5 10.5h5"/>'),
   team: svg('<circle cx="6" cy="5.5" r="2.3"/><path d="M1.8 13.5c.4-2.4 2.1-3.7 4.2-3.7s3.8 1.3 4.2 3.7"/><circle cx="11.3" cy="6" r="1.8"/><path d="M11.5 9.6c1.5.1 2.5 1.2 2.8 3"/>'),
-  lists: svg('<path d="M2 3v4.5l6.5 6.5 5-5L7 2.5H2.5z"/><circle cx="5" cy="5.5" r="1"/>'),
+  clients: svg('<circle cx="8" cy="8" r="6.2"/><circle cx="8" cy="6.5" r="2.2"/><path d="M4.2 12.6c.8-1.6 2.2-2.4 3.8-2.4s3 .8 3.8 2.4"/>'),
+  tags: svg('<path d="M2 3v4.5l6.5 6.5 5-5L7 2.5H2.5z"/><circle cx="5" cy="5.5" r="1"/>'),
+  more: svg('<path d="M4.5 6.5L8 10l3.5-3.5"/>'),
+  less: svg('<path d="M4.5 9.5L8 6l3.5 3.5"/>'),
   importer: svg('<path d="M8 2v8M4.8 7l3.2 3.2L11.2 7M2.5 11v2.5h11V11"/>'),
   clockify: svg('<path d="M13.5 6A5.8 5.8 0 0 0 3 4.5M2.5 10a5.8 5.8 0 0 0 10.5 1.5"/><path d="M3 1.8v2.9h2.9M13 14.2v-2.9h-2.9"/>'),
   notify: svg('<path d="M4 11V7a4 4 0 0 1 8 0v4l1.3 1.5H2.7z"/><path d="M6.6 14a1.5 1.5 0 0 0 2.8 0"/>'),
@@ -1119,23 +1135,35 @@ const ICONS = {
   audit: svg('<path d="M3.5 1.8h9v12.4h-9z"/><path d="M5.5 5h5M5.5 7.5h5M5.5 10h3"/>'),
 };
 
-let drawing = 0;
+let drawing = 0, navMore = false;
 async function render() {
   const turn = ++drawing;
   // Left menu in groups, each item with a small line icon, as in Clockify.
   const waitingWeeks = (data.weeks || []).filter(w => w.status === 'submitted' && w.user_id !== data.me.id).length;
   let lastSection = null;
   const items = [];
+  // Like Clockify's "Show more": the setup screens stay folded away unless opened (or one of them is in use).
+  const extra = key => SECTION[key] === 'Settings';
+  const open = navMore || extra(view);
   for (const [key, s] of Object.entries(screens)) {
     if (s[2] && !s[2]()) continue;
+    if (extra(key) && !open) continue;
     const section = SECTION[key] || '';
     if (section !== lastSection && section) items.push(el('div', { className: 'navsection' }, section));
     lastSection = section;
     const icon = el('span', { className: 'navicon' });
     icon.innerHTML = ICONS[key] || ''; // fixed drawings from this file, never typed text
     items.push(el('button', { type: 'button', className: key === view ? 'on' : '', title: s[0],
-      onclick: guard(() => { view = key; editing = null; projectForm = null; notifyForm = null; pending = null; cal.form = null; return render(); }) },
+      onclick: guard(() => { view = key; editing = null; projectForm = null; notifyForm = null; pending = null; cal.form = null; listView.q = ''; return render(); }) },
       icon, el('span', {}, s[0]), key === 'approvals' && waitingWeeks ? el('span', { className: 'navdot', title: `${waitingWeeks} waiting` }) : null));
+  }
+  if (Object.entries(screens).some(([key, s]) => extra(key) && (!s[2] || s[2]()))) {
+    const icon = el('span', { className: 'navicon' });
+    icon.innerHTML = ICONS[open ? 'less' : 'more'];
+    const toggle = el('button', { type: 'button', className: 'navmore', onclick: guard(() => { navMore = !open; if (!navMore && extra(view)) view = 'tracker'; return render(); }) },
+      icon, el('span', {}, open ? 'Show less' : 'Show more'));
+    const at = items.findIndex(x => x.textContent === 'Settings');
+    if (at >= 0) items.splice(at, 1, toggle); else items.push(toggle);
   }
   $('nav').replaceChildren(...items);
   $('who').replaceChildren(`${data.me.name} (${data.me.role}) `, button(hosted() ? 'Sign out' : 'Switch user', async () => {

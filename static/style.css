@@ -284,3 +284,17 @@ button.apply.hot{background:#03a9f4;box-shadow:none}
   .pagetitle{font-size:17px;margin:2px 0 10px}
 }
 @media print{.pagetitle{display:none}}
+/* Cleaner menu: more air, softer text, folded setup screens */
+@media(min-width:800px){
+  nav button{padding:10px 20px;gap:14px;color:#444;letter-spacing:.3px}
+  nav .navsection{padding:18px 20px 6px}
+  nav button.navmore{color:#999;border-top:1px solid #e4eaee;margin-top:8px}
+  nav button.navmore .navicon{color:#999}
+}
+/* Clients and Tags lists */
+.listtop{padding:0 0 14px;gap:8px}
+.listtop .search{width:220px}
+.addbox{display:inline-flex;gap:8px}
+.addbox input{width:220px}
+.lact{width:180px;justify-content:flex-end;padding-right:12px;gap:4px;border-left:1px dotted #c6d2d9}
+.elist .erow .ewhat{font-size:13px;color:#333}
