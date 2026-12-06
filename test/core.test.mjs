@@ -625,3 +625,77 @@ test("utilization targets: everyone reads them, only admins change them, bad num
   await call(DANIEL, "PUT", "utilization", { user_id: ids[RUTH], weekly: "" }); // back to the standard week
   assert.deepEqual((await call(DANIEL, "GET", "bootstrap"))[1].utilization.weekly, {});
 });
+
+test("a group's team manager sees and approves that group's time; groups can be renamed and deleted", async () => {
+  const group = (await call(DANIEL, "POST", "groups", { name: "Delivery" }))[1].id;
+  await call(DANIEL, "PUT", `groups/${group}`, { user_ids: [ids[RUTH], ids[JAMES]] });
+  const body = entry(1);
+  await call(RUTH, "POST", "entries", body);
+  assert.equal((await call(JAMES, "GET", `entries?user=${ids[RUTH]}`))[1].length, 0); // not a manager yet
+  assert.equal(await status(RUTH, "PUT", `groups/${group}`, { manager_ids: [ids[JAMES]] }), 403);
+  assert.equal(await status(DANIEL, "PUT", `groups/${group}`, { manager_ids: [ids[JAMES]] }), 200);
+  assert.equal((await call(JAMES, "GET", `entries?user=${ids[RUTH]}`))[1].length, 1);
+  assert.ok((await call(JAMES, "GET", "bootstrap"))[1].team.includes(ids[RUTH]));
+  assert.ok(!(await call(JAMES, "GET", "bootstrap"))[1].team.includes(ids[JAMES])); // never their own manager
+  const week = weekOf(localDay(body.start, 0));
+  await call(RUTH, "POST", "weeks", { week, action: "submit" });
+  assert.equal(await status(JAMES, "POST", "weeks", { week, action: "approve", user_id: ids[RUTH] }), 200);
+  assert.equal(await status(DANIEL, "PUT", `groups/${group}`, { name: "Delivery team" }), 200);
+  assert.ok((await call(DANIEL, "GET", "bootstrap"))[1].groups.some((g) => g.name === "Delivery team"));
+  assert.equal(await status(DANIEL, "DELETE", `groups/${group}`), 200);
+  assert.equal((await call(JAMES, "GET", `entries?user=${ids[RUTH]}`))[1].length, 0);
+  assert.equal((await call(RUTH, "GET", "entries"))[1].length, 1); // her time stays
+});
+
+test("project templates and amounts: admins only, amounts only with rate access", async () => {
+  assert.equal(await status(RUTH, "PUT", "templates", { ids: [project] }), 403);
+  assert.equal(await status(DANIEL, "PUT", "templates", { ids: "x" }), 400);
+  assert.deepEqual((await call(DANIEL, "PUT", "templates", { ids: [project, project] }))[1], [project]);
+  assert.deepEqual((await call(RUTH, "GET", "bootstrap"))[1].project_templates, [project]);
+  await call(CALEB, "PUT", `rates/${ids[RUTH]}`, { billable: 120, cost: 50 });
+  await call(RUTH, "POST", "entries", entry(0, { billable: true, project_id: project }));
+  assert.ok(!("project_amounts" in (await call(RUTH, "GET", "bootstrap"))[1]));
+  assert.equal((await call(DANIEL, "GET", "bootstrap"))[1].project_amounts[project], 40); // 20 minutes at $120
+});
+
+test("reminders: admins set rules, bad rules are refused, and people under capacity are told once", async () => {
+  const { outbox, run } = await import("../src/notify.mts");
+  const { Db } = await import("../src/core.mts");
+  const real = outbox.fetch, mail = [], slack = [];
+  try {
+    outbox.fetch = async (url, init) => {
+      const body = JSON.parse(init.body);
+      (url.includes("resend") ? mail : slack).push(body);
+      return Response.json({});
+    };
+    await call(AVI, "PUT", "notify", { slack: "https://hooks.slack.com/services/T0/B0/abcd", resend: "re_test_9999" });
+    await call(AVI, "PUT", "notify", { config: { zone: "UTC", from: "Time <time@amplifyops.io>", kinds: {} } });
+    assert.equal(await status(RUTH, "PUT", "reminders", { reminders: [] }), 403);
+    for (const bad of [{ compare: "sideways" }, { amount: -1 }, { period: "yearly" }, { to: "everyone" }]) {
+      const rule = { everyone: true, compare: "less", amount: "capacity", period: "weekly", to: "them", email: true, ...bad };
+      assert.equal(await status(DANIEL, "PUT", "reminders", { reminders: [rule] }), 400);
+    }
+    const rules = (await call(DANIEL, "PUT", "reminders", { reminders: [
+      { users: [ids[RUTH]], compare: "less", amount: "capacity", period: "weekly", to: "them", email: true, slack: true },
+      { everyone: true, compare: "more", amount: 1, period: "weekly", to: "admins", email: false, slack: true }] }))[1];
+    assert.equal(rules.length, 2);
+    assert.deepEqual((await call(DANIEL, "GET", "bootstrap"))[1].reminders, rules);
+    assert.ok(!("reminders" in (await call(RUTH, "GET", "bootstrap"))[1]));
+    // Ruth logs 2 hours last week; on Monday 9:00 UTC she hears she is under her 40h
+    // the Monday of this week at 9:00 UTC, and the Thursday of the week before (recent enough to log)
+    const thisWeek = weekOf(new Date().toISOString().slice(0, 10));
+    const monday = Date.parse(`${thisWeek}T09:00:00Z`) + 86400_000, tuesday = Date.parse(`${thisWeek}T10:00:00Z`) / 1000 - 3 * 86400; // Thursday of last week
+    assert.deepEqual((await call(RUTH, "POST", "entries", entry(0, { start: tuesday, end: tuesday + 7200 })))[0], 200);
+    const db = new Db(pool);
+    await run(db, monday);
+    const toRuth = mail.filter((m) => m.to[0] === emails[RUTH]);
+    assert.equal(toRuth.length, 1);
+    assert.match(toRuth[0].text, /2\.0h .* under the 40\.0h/);
+    assert.equal(slack.length, 2); // one list per rule: Ruth under, and Ruth over 1h
+    await run(db, monday + 3600_000); // an hour later: nothing again
+    assert.equal(mail.filter((m) => m.to[0] === emails[RUTH]).length, 1);
+    assert.equal(slack.length, 2);
+  } finally {
+    outbox.fetch = real;
+  }
+});

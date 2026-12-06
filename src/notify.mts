@@ -1,7 +1,7 @@
 // Notifications by Slack and by email (through Resend). An admin chooses on the Notifications screen which ones are
 // on, where each goes, and when. Nothing here may ever stop the action that caused it: failures are only reported.
 // The Slack address and the Resend key are kept in the database and never sent back to the browser.
-import { addDays, Fail, weekOf, type Db } from "./core.mts";
+import { addDays, Fail, reminders, utilization, weekOf, type Db } from "./core.mts";
 
 export const KINDS = ["log", "submit", "decided", "retainer", "timer"] as const;
 const DEFAULTS: any = {
@@ -218,6 +218,61 @@ export async function run(db: Db, at = Date.now()) {
       sent.timer.push(r.id);
     }
     sent.timer = sent.timer.filter((id: number) => running.some((r) => r.id === id));
+  }
+
+  // Team reminders (Team > Reminders): checked at 9am for the day, week or month that just ended.
+  sent.reminders ??= {};
+  const rules = (await reminders(db)).filter((x) => x.on && (x.slack || x.email));
+  if (rules.length && hour >= 9) {
+    const u = await utilization(db);
+    const workdays = (from: string, to: string) => {
+      let n = 0;
+      for (let d = from; d <= to; d = addDays(d, 1)) { const w = new Date(d + "T12:00:00Z").getUTCDay(); if (w > 0 && w < 6) n++; }
+      return n;
+    };
+    const yesterday = addDays(today, -1), lastWeek = addDays(week, -7);
+    const lastMonthEnd = addDays(`${month}-01`, -1), lastMonthStart = lastMonthEnd.slice(0, 8) + "01";
+    const groupMembers = await db.rows("select group_id, user_id from group_members");
+    for (const rule of rules) {
+      // the period that just ended, and its share of a working week (capacity is set per week)
+      const [key, from, to, share] = rule.period === "daily" ? [yesterday, yesterday, yesterday, workdays(yesterday, yesterday) / 5]
+        : rule.period === "weekly" ? (weekday === 1 ? [lastWeek, lastWeek, addDays(lastWeek, 6), 1] : [])
+          : p.day === "01" ? [lastMonthStart, lastMonthStart, lastMonthEnd, workdays(lastMonthStart, lastMonthEnd) / 5] : [];
+      if (!key || sent.reminders[rule.id] === key || !share) continue; // not due, already done, or a weekend day
+      const inGroups = new Set(groupMembers.filter((m) => rule.groups.includes(m.group_id)).map((m) => m.user_id));
+      const who = people.filter((x) => rule.everyone || rule.users.includes(x.id) || inGroups.has(x.id));
+      const done = new Map((await db.rows(`select user_id, sum("end"-start)::float8 s from entries where "end" is not null and day between ? and ? group by user_id`,
+        from, to)).map((x) => [x.user_id, x.s]));
+      const hits = who.map((x) => {
+        const limit = rule.amount === "capacity" ? (u.weekly[x.id] ?? u.hours) * share : rule.amount;
+        const got = (done.get(x.id) || 0) / 3600;
+        return { ...x, limit, got };
+      }).filter((x) => x.limit > 0 && (rule.compare === "less" ? x.got < x.limit : x.got > x.limit));
+      sent.reminders[rule.id] = key;
+      if (!hits.length) continue;
+      const when = rule.period === "daily" ? `on ${from}` : rule.period === "weekly" ? `in the week of ${from}` : `in ${from.slice(0, 7)}`;
+      const word = rule.compare === "less" ? "under" : "over";
+      const line = (x: any) => `${x.name}: ${x.got.toFixed(1)}h of ${x.limit.toFixed(1)}h`;
+      if (rule.email) {
+        if (rule.to === "them") {
+          for (const x of hits) note("reminder", 1, await send(db, { slack: false, email: true }, [x], rule.compare === "less" ? "Please check your time" : "You tracked a lot of time",
+            `You tracked ${x.got.toFixed(1)}h ${when}, ${word} the ${x.limit.toFixed(1)}h expected. ${rule.compare === "less" ? "Please add anything missing." : "Please check nothing was logged twice or left running."}`));
+        } else {
+          const managers = rule.to === "admins" ? people.filter((x) => x.role !== "member").map((x) => ({ ...x, mine: hits }))
+            : await Promise.all(people.map(async (m) => {
+              const team = new Set((await db.rows(`select user_id from team_managers where manager_id=?
+                union select gm.user_id from group_members gm join group_managers g on g.group_id=gm.group_id where g.user_id=?`, m.id, m.id)).map((x) => x.user_id));
+              return { ...m, mine: hits.filter((x) => team.has(x.id) && x.id !== m.id) };
+            }));
+          for (const m of managers.filter((x) => x.mine.length)) {
+            note("reminder", 1, await send(db, { slack: false, email: true }, [m], `Time ${word} target ${when}`, m.mine.map(line).join("\n")));
+          }
+        }
+      }
+      if (rule.slack) note("reminder", rule.email ? 0 : 1, await send(db, { slack: true, email: false }, [], `Time ${word} target ${when}`, hits.map(line).join("\n")));
+    }
+    const live = new Set(rules.map((x) => String(x.id)));
+    for (const id of Object.keys(sent.reminders)) if (!live.has(id)) delete sent.reminders[id];
   }
 
   result.problems = [...new Set(result.problems)].slice(0, 10);

@@ -54,7 +54,15 @@ with any difference of a minute or more flagged.
 - **Utilization.** On the Dashboard: billable hours against available hours for each person, rolled up to a team
   total next to the team target. Admins set the target, the standard week, and anyone's own weekly hours.
 
-Rates over time, the ID columns in exports, logos and utilization settings are in the Netlify build only.
+- **Team.** Members, Groups and Reminders tabs, as in Clockify. A group's assigned team manager sees and approves
+  everyone in the group. Reminders: "if these people track less (or more) than their work capacity (or N hours) on a
+  daily, weekly or monthly basis, tell them, their team managers or the admins" by email and/or Slack, checked at 9am.
+- **Projects.** Filters, a table you edit in place (name, client, access), bulk changes for ticked rows (client,
+  access, colour, estimate, archive, restore), a "Create new project" pop-up that can start from a template, and
+  each project's amount for people with rate access.
+
+Rates over time, the ID columns in exports, logos, utilization, group managers, reminders and templates are in the
+Netlify build only.
 
 ## Notifications (Netlify build only)
 

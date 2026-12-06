@@ -81,8 +81,11 @@ export const isAdmin = (u: any) => u.role === "owner" || u.role === "admin";
 export function needAdmin(u: any) {
   if (!isAdmin(u)) throw new Fail(403, "Only owners and admins can do that.");
 }
+/** The people a manager manages, as SQL taking the manager's id twice: picked one by one, or in a group they manage. */
+const MANAGED = `select user_id from team_managers where manager_id=?
+  union select m.user_id from group_members m join group_managers g on g.group_id=m.group_id where g.user_id=? and m.user_id<>g.user_id`;
 async function teamOf(db: Db, user: any): Promise<Set<number>> {
-  return new Set((await db.rows("select user_id from team_managers where manager_id=?", user.id)).map((r) => r.user_id));
+  return new Set((await db.rows(MANAGED, user.id, user.id)).map((r) => r.user_id));
 }
 async function managedProjects(db: Db, user: any): Promise<Set<number>> {
   return new Set((await db.rows("select project_id from project_managers where user_id=?", user.id)).map((r) => r.project_id));
@@ -136,9 +139,9 @@ async function fetchEntries(db: Db, user: any, q: any) {
   const where = ["e.day>=?", "e.day<=?"];
   const args: any[] = [q.from || "0000", q.to || "9999"];
   if (!isAdmin(user)) {
-    where.push(`(e.user_id=? or e.user_id in (select user_id from team_managers where manager_id=?)
+    where.push(`(e.user_id=? or e.user_id in (${MANAGED})
       or e.project_id in (select project_id from project_managers where user_id=?))`);
-    args.push(user.id, user.id, user.id);
+    args.push(user.id, user.id, user.id, user.id);
   }
   if (q.group) {
     where.push("e.user_id in (select user_id from group_members where group_id=?)");
@@ -719,9 +722,31 @@ async function importCsv(db: Db, user: any, body: any) {
 }
 
 // ---------- utilization: a team billable target and each person's weekly hours ----------
-async function utilization(db: Db) {
+export async function utilization(db: Db) {
   const saved = (await db.one("select value from settings where key='utilization'"))?.value;
   return { target: 75, hours: 40, weekly: {} as Record<string, number>, ...(saved ? JSON.parse(saved) : {}) };
+}
+
+// ---------- reminders: "if these people track less (or more) than X on a daily/weekly/monthly basis, tell someone" ----------
+export async function reminders(db: Db): Promise<any[]> {
+  const saved = (await db.one("select value from settings where key='reminders'"))?.value;
+  try { return saved ? JSON.parse(saved) : []; } catch { return []; }
+}
+async function saveReminders(db: Db, given: any) {
+  if (!Array.isArray(given) || given.length > 50) throw bad();
+  const ids = (v: any) => (Array.isArray(v) ? [...new Set(v.map(int))].slice(0, 500) : []);
+  const pick = (v: any, allowed: string[]) => { if (!allowed.includes(v)) throw bad(); return v; };
+  const clean = given.map((g: any, i: number) => ({
+    id: Number.isInteger(g?.id) && g.id > 0 ? g.id : Date.now() + i,
+    users: ids(g.users), groups: ids(g.groups), everyone: !!g.everyone,
+    compare: pick(g.compare, ["less", "more"]),
+    amount: g.amount === "capacity" ? "capacity" : (() => { const n = Number(g.amount); if (!Number.isFinite(n) || n <= 0 || n > 744) throw bad(); return n; })(),
+    period: pick(g.period, ["daily", "weekly", "monthly"]),
+    to: pick(g.to, ["them", "admins", "managers"]),
+    slack: !!g.slack, email: !!g.email, on: g.on !== false,
+  }));
+  await db.run("insert into settings(key,value) values('reminders',?) on conflict(key) do update set value=excluded.value", JSON.stringify(clean));
+  return clean;
 }
 
 // ---------- everything the screens need at start ----------
@@ -738,7 +763,7 @@ async function bootstrap(db: Db, user: any) {
     tasks: (await db.rows("select * from tasks order by name")).filter((t) => allowed.has(t.project_id)),
     weeks: await db.rows(
       `select * from weeks where ?::boolean or user_id=? or user_id in
-       (select user_id from team_managers where manager_id=?) order by week desc`, isAdmin(user), user.id, user.id),
+       (${MANAGED}) order by week desc`, isAdmin(user), user.id, user.id, user.id),
     users: [user],
     options: await db.rows("select * from field_options order by name"),
     archived: await db.rows("select * from archived"),
@@ -758,6 +783,8 @@ async function bootstrap(db: Db, user: any) {
     data.groups = await db.rows("select * from groups_ order by name");
     data.group_members = await db.rows("select * from group_members");
     data.team_managers = await db.rows("select * from team_managers");
+    data.group_managers = await db.rows("select * from group_managers");
+    data.reminders = await reminders(db);
     data.managers = await db.rows("select * from project_managers");
     tracked = allowed;
   } else { // members should not learn the whole client list
@@ -784,7 +811,23 @@ async function bootstrap(db: Db, user: any) {
   if (user.can_rates) {
     data.rates = await db.rows("select * from rates");
     data.rate_history = await db.rows("select * from rate_history order by user_id, from_day desc");
+    // Each project's billable amount, all time, at the rate each person had on the day (same period as project_seconds)
+    const history = new Map<number, any[]>();
+    for (const r of [...data.rate_history].reverse()) history.set(r.user_id, [...(history.get(r.user_id) || []), r]);
+    for (const r of data.rates) if (!history.has(r.user_id)) history.set(r.user_id, [{ ...r, from_day: "2000-01-01" }]); // no history yet
+    const month = new Date().toISOString().slice(0, 7);
+    const amounts: Record<number, number> = {};
+    for (const e of await db.rows(
+      `select e.project_id, e.user_id, e.day, e.start, e."end", p.estimate_monthly from entries e join projects p on p.id=e.project_id
+       where e.billable=1 and e."end" is not null`)) {
+      if (e.estimate_monthly && !e.day.startsWith(month)) continue;
+      let rate = 0;
+      for (const r of history.get(e.user_id) || []) if (r.from_day <= e.day) rate = r.billable || 0;
+      amounts[e.project_id] = (amounts[e.project_id] || 0) + seconds(e, false) / 3600 * rate;
+    }
+    data.project_amounts = Object.fromEntries(Object.entries(amounts).map(([k, v]) => [k, Math.round(v * 100) / 100]));
   }
+  data.project_templates = JSON.parse((await db.one("select value from settings where key='project_templates'"))?.value || "[]");
   return data;
 }
 
@@ -884,8 +927,28 @@ async function api(db: Db, user: any, method: string, parts: string[], q: any, b
   }
   if (route === "PUT groups" && ident) {
     needAdmin(user);
-    await replaceLinks(db, "group_members", "group_id", "user_id", ident, body.user_ids);
+    if (has(body, "name")) await db.run("update groups_ set name=? where id=?", requiredName(body), ident);
+    if (has(body, "user_ids")) await replaceLinks(db, "group_members", "group_id", "user_id", ident, body.user_ids);
+    if (has(body, "manager_ids")) await replaceLinks(db, "group_managers", "group_id", "user_id", ident, body.manager_ids);
     return {};
+  }
+  if (route === "DELETE groups" && ident) { // people and their time stay; only the grouping goes
+    needAdmin(user);
+    await db.run("delete from group_members where group_id=?", ident);
+    await db.run("delete from group_managers where group_id=?", ident);
+    await db.run("delete from groups_ where id=?", ident);
+    return {};
+  }
+  if (route === "PUT templates") { // projects whose settings, people and tasks new projects can start from
+    needAdmin(user);
+    const ids = Array.isArray(body.ids) ? [...new Set(body.ids.map(int))].slice(0, 100) : null;
+    if (!ids) throw bad();
+    await db.run("insert into settings(key,value) values('project_templates',?) on conflict(key) do update set value=excluded.value", JSON.stringify(ids));
+    return ids;
+  }
+  if (route === "PUT reminders") {
+    needAdmin(user);
+    return saveReminders(db, body.reminders);
   }
   if (route === "PUT team" && ident) {
     needAdmin(user);

@@ -700,147 +700,388 @@ async function approvals() {
   return out;
 }
 
-let projectForm = null;
-async function projects() {
-  const admin = isAdmin();
-  const mine = p => admin || data.managed.includes(p.id);
-  const ids = (list, p) => (list || []).filter(m => m.project_id === p.id).map(m => m.user_id);
-  const edit = p => () => {
-    projectForm = p ? { ...p, member_ids: ids(data.members, p), ...(admin ? { manager_ids: ids(data.managers, p) } : {}) }
-      : { name: '', client_id: '', color: '#03a9f4', active: 1, member_ids: [], manager_ids: [] };
-    return render();
-  };
-  const f = projectForm;
-  const form = f && card(el('div', { className: 'bar' },
-    input(f.name, v => f.name = v, { placeholder: 'Project name' }),
-    admin ? select(live('clients', data.clients, f.client_id).map(c => [c.id, c.name]), f.client_id, v => f.client_id = v, 'Client') : null,
-    input(f.color, v => f.color = v, { type: 'color' }),
-    input(f.estimate_hours, v => f.estimate_hours = v, { type: 'number', min: 0, placeholder: 'Estimate (hours)' }),
-    check('Estimate resets monthly', f.estimate_monthly, v => f.estimate_monthly = v),
-    check('Requester / Delivery Area fields', f.custom_fields, v => f.custom_fields = v),
-    check('Private', f.private, v => f.private = v),
-    check('Active', f.active, v => f.active = v)),
-  el('div', { className: 'bar' }, 'Access when private:', data.users.filter(u => u.active && u.role === 'member').map(u =>
-    check(u.name, f.member_ids.includes(u.id), on => f.member_ids = on ? [...f.member_ids, u.id] : f.member_ids.filter(x => x !== u.id))),
-    data.groups.map(g => button(`+ ${g.name} group`, () => {
-      const add = data.group_members.filter(m => m.group_id === g.id).map(m => m.user_id);
-      f.member_ids = [...new Set([...f.member_ids, ...add])];
-      return render();
-    }, 'link'))),
-  admin ? el('div', { className: 'bar' }, 'Project managers:', data.users.filter(u => u.active).map(u =>
-    check(u.name, f.manager_ids.includes(u.id), on => f.manager_ids = on ? [...f.manager_ids, u.id] : f.manager_ids.filter(x => x !== u.id)))) : null,
-  el('div', { className: 'bar' },
-    button('Save project', async () => {
-      await api(f.id ? 'PUT' : 'POST', f.id ? `projects/${f.id}` : 'projects', f);
-      projectForm = null;
-      await refresh();
-    }, 'primary'),
-    f.id ? button('Add task', async () => {
-      const name = prompt('Task name');
-      if (name) { await api('POST', 'tasks', { project_id: f.id, name }); await refresh(); }
-    }) : null,
-    button('Cancel', () => { projectForm = null; return render(); })));
+// ---------- Projects, laid out like Clockify's: filters, a table you can edit in place, bulk changes, a create pop-up ----------
+let projectForm = null, newProject = null, renaming = null;
+const projFilter = { status: 'active', client: '', access: '', budget: '', q: '' };
+const picked = new Set();
+const favKey = () => `fav-projects-${data.me.id}`;
+const favorites = () => { try { return JSON.parse(localStorage.getItem(favKey()) || '[]'); } catch { return []; } };
+// Saves one project with a change, keeping everything else as it is (people and managers stay untouched).
+const saveProjectChange = (p, change) => api('PUT', `projects/${p.id}`, {
+  name: p.name, client_id: p.client_id, color: p.color, private: p.private, estimate_hours: p.estimate_hours,
+  estimate_monthly: p.estimate_monthly, custom_fields: p.custom_fields, active: p.active, ...change });
+const modal = (title, close, ...body) => el('div', { className: 'overlay', onclick: e => { if (e.target.classList.contains('overlay')) close(); } },
+  el('div', { className: 'modal' }, el('div', { className: 'modalhead' }, el('span', {}, title),
+    el('button', { type: 'button', className: 'iconbtn', textContent: '✕', title: 'Close', onclick: guard(close) })), ...body));
 
-  const progress = p => {
-    if (!mine(p)) return '';
-    const hours = (data.project_seconds[p.id] || 0) / 3600;
-    if (!p.estimate_hours) return `${hours.toFixed(2)}h`;
-    const pct = hours / p.estimate_hours * 100;
-    return el('div', {}, `${hours.toFixed(2)}h of ${p.estimate_hours}h (${pct.toFixed(0)}%)${p.estimate_monthly ? ' this month' : ''}`,
-      el('div', { className: 'progress' }, el('div', { style: `width:${Math.min(100, pct)}%;${pct > 100 ? 'background:#e53935' : ''}` })));
+async function projects() {
+  const admin = isAdmin(), money = data.me.can_rates;
+  const mine = p => admin || data.managed.includes(p.id);
+  const f = projFilter, favs = favorites(), templates = data.project_templates || [];
+  const ids = (list, p) => (list || []).filter(m => m.project_id === p.id).map(m => m.user_id);
+  const shown = data.projects.filter(p => {
+    if (f.status !== 'all' && (f.status === 'active') !== !!p.active) return false;
+    if (f.client && p.client_id != f.client) return false;
+    if (f.access && (f.access === 'private') !== !!p.private) return false;
+    if (f.budget === 'monthly' ? !(p.estimate_hours && p.estimate_monthly) : f.budget === 'fixed' ? !(p.estimate_hours && !p.estimate_monthly) : f.budget === 'none' ? !!p.estimate_hours : false) return false;
+    return !f.q || p.name.toLowerCase().includes(f.q.toLowerCase()) || (p.client || '').toLowerCase().includes(f.q.toLowerCase());
+  }).sort((a, b) => favs.includes(b.id) - favs.includes(a.id));
+  for (const id of [...picked]) if (!shown.some(p => p.id === id && mine(p))) picked.delete(id);
+  const redraw = () => render();
+  const clients = live('clients', data.clients).map(c => [c.id, c.name]);
+
+  // --- filter bar (applies as you choose)
+  const opt = (value, set, options) => select(options, value, v => { set(v); return redraw(); });
+  const filterBar = el('div', { className: 'card filterbar' }, el('span', { className: 'flabel' }, 'Filter'),
+    opt(f.status, v => f.status = v, [['active', 'Active'], ['archived', 'Archived'], ['all', 'All']]),
+    opt(f.client, v => f.client = v, [['', 'Client'], ...clients]),
+    opt(f.access, v => f.access = v, [['', 'Access'], ['public', 'Public'], ['private', 'Private']]),
+    opt(f.budget, v => f.budget = v, [['', 'Budget'], ['monthly', 'Monthly retainer'], ['fixed', 'Fixed estimate'], ['none', 'No estimate']]),
+    el('input', { type: 'search', className: 'search grow', placeholder: 'Find by name or client', value: f.q,
+      oninput: e => { f.q = e.target.value; clearTimeout(f.t); f.t = setTimeout(() => redraw().then(() => $('main').querySelector('.filterbar .search')?.focus()), 250); } }),
+    Object.entries(f).some(([k, v]) => k !== 't' && v && !(k === 'status' && v === 'active'))
+      ? button('Clear filters', () => { Object.assign(projFilter, { status: 'active', client: '', access: '', budget: '', q: '' }); return redraw(); }, 'link') : null);
+
+  // --- bulk bar, shown when rows are ticked
+  const chosen = shown.filter(p => picked.has(p.id));
+  const bulk = async (label, change) => {
+    for (const p of chosen) await saveProjectChange(p, typeof change === 'function' ? change(p) : change);
+    picked.clear(); await refresh(); say(`${label}: ${chosen.length} project${chosen.length === 1 ? '' : 's'}.`, true);
   };
-  const rows = data.projects.map(p => [el('span', {}, dot(p.color), p.name, p.active ? '' : ' (archived)', el('span', { className: 'idtag', title: 'Permanent ID (also in exports)' }, `ID ${p.id}`)), p.client,
-    p.private ? 'Private' : 'Public', ...(admin || data.managed.length
-      ? [progress(p), mine(p) ? button('Edit', edit(p), 'link') : ''] : [])]);
-  return [admin ? el('div', { className: 'bar' }, button('Create new project', edit(null), 'primary')) : null, form,
-    card(table(['Name', 'Client', 'Access', ...(admin || data.managed.length ? ['Tracked', ''] : [])], rows))];
+  const bulkBar = chosen.length ? el('div', { className: 'bulkbar' }, el('b', {}, `${chosen.length} selected`),
+    admin ? select(clients, '', v => v && bulk('Client changed', { client_id: +v }), 'Change client ▾') : null,
+    button('Make public', () => bulk('Made public', { private: 0 }), 'link'),
+    button('Make private', () => bulk('Made private', { private: 1 }), 'link'),
+    el('label', { className: 'small' }, 'Colour', el('input', { type: 'color', value: chosen[0].color, onchange: guard(e => bulk('Colour changed', { color: e.target.value })) })),
+    el('label', { className: 'small' }, 'Estimate', el('input', { type: 'number', min: 0, placeholder: 'hours', style: 'width:80px',
+      onchange: guard(e => bulk('Estimate changed', { estimate_hours: e.target.value })) })),
+    chosen.some(p => p.active) ? button('Archive', async () => { if (confirm(`Archive ${chosen.filter(p => p.active).length} project(s)? Their time stays in reports.`)) await bulk('Archived', { active: 0 }); }, 'link danger') : null,
+    chosen.some(p => !p.active) ? button('Restore', () => bulk('Restored', { active: 1 }), 'link') : null,
+    el('span', { className: 'spacer' }), button('Clear selection', () => { picked.clear(); return redraw(); }, 'link')) : null;
+
+  // --- the table
+  const editable = shown.filter(mine);
+  const all = editable.length && editable.every(p => picked.has(p.id));
+  const usd = n => `USD ${Number(n || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+  const row = p => {
+    const can = mine(p), hours = (data.project_seconds?.[p.id] || 0) / 3600;
+    const pct = p.estimate_hours ? hours / p.estimate_hours * 100 : null;
+    const fav = favs.includes(p.id);
+    const nameCell = renaming === p.id
+      ? el('input', { value: p.name, className: 'inlinename', onkeydown: e => { if (e.key === 'Enter') e.target.blur(); if (e.key === 'Escape') { renaming = null; redraw(); } },
+        onblur: guard(async e => { const v = e.target.value.trim(); renaming = null; if (v && v !== p.name) { await saveProjectChange(p, { name: v }); await refresh(); } else await redraw(); }) })
+      : el('span', { className: can ? 'editable' : '', title: can ? 'Click to rename' : '', onclick: can ? () => { renaming = p.id; redraw().then(() => $('main').querySelector('.inlinename')?.focus()); } : null },
+        el('span', { className: 'pdot', style: `background:${p.color}` }), p.name);
+    const more = can ? el('details', { className: 'menu' }, el('summary', { title: 'More actions' }, '⋮'), el('div', { className: 'menuwide' },
+      button('Edit details, people and tasks', () => { projectForm = { ...p, member_ids: ids(data.members, p), ...(admin ? { manager_ids: ids(data.managers, p) } : {}) }; return redraw(); }, 'link'),
+      admin ? button(templates.includes(p.id) ? 'Remove as template' : 'Set as template', async () => {
+        data.project_templates = await api('PUT', 'templates', { ids: templates.includes(p.id) ? templates.filter(x => x !== p.id) : [...templates, p.id] }); await redraw();
+      }, 'link') : null,
+      button(p.active ? 'Archive' : 'Restore', async () => { await saveProjectChange(p, { active: p.active ? 0 : 1 }); await refresh(); }, p.active ? 'link danger' : 'link'))) : null;
+    return el('div', { className: 'trow' + (p.active ? '' : ' archived') + (picked.has(p.id) ? ' picked' : '') },
+      el('div', { className: 'pcheck' }, can ? el('input', { type: 'checkbox', checked: picked.has(p.id), onchange: e => { e.target.checked ? picked.add(p.id) : picked.delete(p.id); redraw(); } }) : null),
+      el('div', { className: 'pname' }, nameCell, templates.includes(p.id) ? el('span', { className: 'rbadge soft' }, 'Template') : null,
+        p.active ? null : el('span', { className: 'muted small' }, ' archived'), el('span', { className: 'idtag' }, `ID ${p.id}`)),
+      el('div', { className: 'pclient' }, admin ? select(clients.some(([id]) => id === p.client_id) ? clients : [[p.client_id, p.client], ...clients], p.client_id,
+        async v => { await saveProjectChange(p, { client_id: +v }); await refresh(); }) : p.client),
+      el('div', { className: 'ptracked' }, can ? el('div', {}, el('div', {}, `${hours.toFixed(2)}h`, p.estimate_monthly && p.estimate_hours ? el('span', { className: 'muted', title: 'Resets every month' }, ' ↻') : null),
+        p.estimate_hours ? el('div', { className: 'muted small' }, `of ${Number(p.estimate_hours).toFixed(2)}h`) : null) : ''),
+      money ? el('div', { className: 'pamount' }, usd(data.project_amounts?.[p.id])) : null,
+      el('div', { className: 'pprogress' }, pct === null || !can ? '-' : el('div', { className: 'pbar' }, el('span', { className: 'small' }, `${pct.toFixed(2)}%`),
+        el('div', { className: 'progress' }, el('div', { style: `width:${Math.min(100, pct)}%;${pct > 100 ? 'background:#e53935' : ''}` })))),
+      el('div', { className: 'paccess' }, can ? select([['0', 'Public'], ['1', 'Private']], String(p.private ? 1 : 0),
+        async v => { await saveProjectChange(p, { private: +v }); await refresh(); }) : (p.private ? 'Private' : 'Public')),
+      el('div', { className: 'pstar' }, el('button', { type: 'button', className: 'iconbtn' + (fav ? ' on' : ''), textContent: fav ? '★' : '☆', title: fav ? 'Unpin from the top' : 'Pin to the top',
+        onclick: () => { localStorage.setItem(favKey(), JSON.stringify(fav ? favs.filter(x => x !== p.id) : [...favs, p.id])); redraw(); } })),
+      el('div', { className: 'tmore' }, more));
+  };
+  const exportCsv = () => download('Amplify_Time_Projects.csv', [['ID', 'Name', 'Client', 'Client ID', 'Tracked (h)', 'Estimate (h)', 'Resets monthly', ...(money ? ['Amount (USD)'] : []), 'Access', 'Archived'],
+    ...shown.map(p => [String(p.id), p.name, p.client, String(p.client_id), ((data.project_seconds?.[p.id] || 0) / 3600).toFixed(2), p.estimate_hours ?? '',
+      p.estimate_monthly ? 'Yes' : 'No', ...(money ? [String(data.project_amounts?.[p.id] || 0)] : []), p.private ? 'Private' : 'Public', p.active ? 'No' : 'Yes'])]);
+  const list = el('div', { className: 'card tlist' },
+    el('div', { className: 'tbarhead' }, el('span', {}, `Projects (${shown.length})`), button('Export ▾', exportCsv, 'link')),
+    el('div', { className: 'trow thead' },
+      el('div', { className: 'pcheck' }, editable.length ? el('input', { type: 'checkbox', checked: all, title: 'Select all',
+        onchange: e => { for (const p of editable) e.target.checked ? picked.add(p.id) : picked.delete(p.id); redraw(); } }) : null),
+      el('div', { className: 'pname' }, 'Name'), el('div', { className: 'pclient' }, 'Client'), el('div', { className: 'ptracked' }, 'Tracked'),
+      money ? el('div', { className: 'pamount' }, 'Amount') : null, el('div', { className: 'pprogress' }, 'Progress'),
+      el('div', { className: 'paccess' }, 'Access'), el('div', { className: 'pstar' }), el('div', { className: 'tmore' })),
+    shown.length ? shown.map(row) : el('div', { className: 'note' }, 'No projects match these filters.'));
+
+  // --- "Create new project" pop-up, like Clockify's
+  const n = newProject;
+  const create = n && modal('Create new project', () => { newProject = null; return redraw(); },
+    enterKey(el('div', { className: 'modalbody' },
+      el('div', { className: 'mrow' }, input(n.name, v => n.name = v, { placeholder: 'Enter project name', className: 'grow', autofocus: true }),
+        select(clients, n.client_id, v => n.client_id = v, 'Select client')),
+      el('div', { className: 'mrow' }, el('input', { type: 'color', value: n.color, title: 'Colour', onchange: e => n.color = e.target.value }),
+        check('Public', !n.private, v => { n.private = !v; }),
+        select(templates.map(id => data.projects.find(p => p.id === id)).filter(Boolean).map(p => [p.id, p.name]), n.template, v => n.template = v, 'No template')),
+      el('div', { className: 'mfoot' }, button('Cancel', () => { newProject = null; return redraw(); }, 'link'),
+        button('Create', async () => {
+          const from = data.projects.find(p => p.id == n.template);
+          const body = { name: n.name, client_id: n.client_id, color: n.color, private: n.private, active: 1,
+            ...(from ? { estimate_hours: from.estimate_hours, estimate_monthly: from.estimate_monthly, custom_fields: from.custom_fields,
+              member_ids: ids(data.members, from), manager_ids: ids(data.managers, from) } : {}) };
+          const { id } = await api('POST', 'projects', body);
+          if (from) for (const t of data.tasks.filter(t => t.project_id === from.id)) await api('POST', 'tasks', { project_id: id, name: t.name });
+          newProject = null; await refresh(); say('Project created.', true);
+        }, 'primary')))));
+
+  // --- full details (estimate, custom fields, who has access, managers, tasks), from the ⋮ menu
+  const d = projectForm;
+  const details = d && modal(`Edit ${d.name}`, () => { projectForm = null; return redraw(); },
+    el('div', { className: 'modalbody' },
+      el('div', { className: 'mrow' }, input(d.name, v => d.name = v, { placeholder: 'Project name', className: 'grow' }),
+        admin ? select(live('clients', data.clients, d.client_id).map(c => [c.id, c.name]), d.client_id, v => d.client_id = v, 'Client') : null,
+        el('input', { type: 'color', value: d.color, onchange: e => d.color = e.target.value })),
+      el('div', { className: 'mrow' }, el('label', {}, 'Estimate', input(d.estimate_hours, v => d.estimate_hours = v, { type: 'number', min: 0, placeholder: 'hours', style: 'width:90px' }), 'h'),
+        check('Resets every month (retainer)', d.estimate_monthly, v => d.estimate_monthly = v)),
+      el('div', { className: 'mrow' }, check('Requester / Delivery Area fields', d.custom_fields, v => d.custom_fields = v),
+        check('Private', d.private, v => d.private = v), check('Active', d.active, v => d.active = v)),
+      el('div', { className: 'msection' }, el('div', { className: 'muted small' }, 'Access when private'),
+        el('div', { className: 'mwrap' }, data.users.filter(u => u.active && u.role === 'member').map(u =>
+          check(u.name, d.member_ids.includes(u.id), on => d.member_ids = on ? [...d.member_ids, u.id] : d.member_ids.filter(x => x !== u.id))),
+        data.groups.map(g => button(`+ ${g.name} group`, () => {
+          d.member_ids = [...new Set([...d.member_ids, ...data.group_members.filter(m => m.group_id === g.id).map(m => m.user_id)])];
+          return redraw();
+        }, 'link')))),
+      admin ? el('div', { className: 'msection' }, el('div', { className: 'muted small' }, 'Project managers'),
+        el('div', { className: 'mwrap' }, data.users.filter(u => u.active).map(u =>
+          check(u.name, d.manager_ids.includes(u.id), on => d.manager_ids = on ? [...d.manager_ids, u.id] : d.manager_ids.filter(x => x !== u.id))))) : null,
+      el('div', { className: 'msection' }, el('div', { className: 'muted small' }, 'Tasks'),
+        el('div', { className: 'mwrap' }, data.tasks.filter(t => t.project_id === d.id).map(t => el('span', { className: 'chip' }, t.name)),
+          button('+ Add task', async () => { const name = prompt('Task name'); if (name) { await api('POST', 'tasks', { project_id: d.id, name }); await refresh(); } }, 'link'))),
+      el('div', { className: 'mfoot' }, button('Cancel', () => { projectForm = null; return redraw(); }, 'link'),
+        button('Save', async () => { await api('PUT', `projects/${d.id}`, d); projectForm = null; await refresh(); say('Project saved.', true); }, 'primary'))));
+
+  return [admin ? el('div', { className: 'bar righttop pagetop' }, el('span', { className: 'spacer' }),
+      button('Create new project', () => { newProject = { name: '', client_id: '', color: '#03a9f4', private: 0, template: '' }; return redraw().then(() => $('main').querySelector('.modal input')?.focus()); }, 'primary')) : null,
+    filterBar, bulkBar, list,
+    el('div', { className: 'note' }, 'Click a name to rename it; change client or access right in the table. Tick rows to change several at once. ★ pins a project to the top for you.'),
+    create, details];
 }
 
+// ---------- Team: Members, Groups and Reminders tabs, laid out like Clockify's ----------
 const newUser = { name: '', email: '', role: 'member' };
+let teamTab = 'members', addingMember = false;
+const teamFilter = { status: 'active', billable: '', cost: '', role: '', group: '', q: '' };
+// A dropdown of tick boxes (Clockify's chips with a ▾). Saves the whole selection each time one changes.
+function chooser(label, chosen, options, save, empty = '+ Add') {
+  return el('details', { className: 'menu chooser' },
+    el('summary', { className: chosen.length ? 'chip' : 'addlink', title: label }, chosen.length
+      ? options.filter(([id]) => chosen.includes(id)).map(([, n]) => n).join(', ') + ' ▾' : empty),
+    el('div', {}, options.length ? options.map(([id, n]) => check(n, chosen.includes(id), async on => {
+      await save(on ? [...chosen, id] : chosen.filter(x => x !== id));
+      await refresh();
+    })) : el('span', { className: 'muted small' }, 'Nothing to choose')));
+}
+const managesPeople = id => data.team_managers.some(m => m.manager_id === id) || (data.group_managers || []).some(m => m.user_id === id);
+const managesProjects = id => data.managers.some(m => m.user_id === id);
+const tabsBar = (tabs, current, set) => el('div', { className: 'ttabs' },
+  tabs.map(([k, label]) => button(label, () => { set(k); return render(); }, current === k ? 'on' : '')));
+
 async function team() {
-  const me = data.me, owner = me.role === 'owner';
+  const body = teamTab === 'groups' ? groupsTab() : teamTab === 'reminders' ? remindersTab() : membersTab();
+  return [tabsBar([['members', 'Members'], ['groups', 'Groups'], ['reminders', 'Reminders']], teamTab, k => { teamTab = k; }),
+    el('div', { className: 'tabbody' }, ...body)];
+}
+
+function membersTab() {
+  const me = data.me, owner = me.role === 'owner', money = me.can_rates;
+  const f = teamFilter;
   const save = (u, change) => async () => { await api('PUT', `users/${u.id}`, change); await refresh(); };
-  const rateCell = u => {
-    // A new rate applies from a chosen day on; earlier time keeps the rate it had. "All past time" rewrites history.
-    const history = (data.rate_history || []).filter(x => x.user_id === u.id);
-    const r = { billable: '', cost: '', ...data.rates.find(x => x.user_id === u.id), from: iso(new Date()), all: !history.length };
-    const tz = -new Date().getTimezoneOffset();
-    const money = n => n === null || n === undefined ? '-' : `$${Number(n).toFixed(2)}`;
-    return el('span', { className: 'ratecell' },
-      input(r.billable, v => r.billable = v, { type: 'number', min: 0, step: '0.01', placeholder: 'Billable', style: 'width:90px', title: 'Billable rate (USD per hour)' }),
-      input(r.cost, v => r.cost = v, { type: 'number', min: 0, step: '0.01', placeholder: 'Cost', style: 'width:90px', title: 'Cost rate (USD per hour)' }),
-      el('span', { className: 'muted small' }, 'from'),
-      input(r.from, v => r.from = v, { type: 'date', style: 'width:140px', title: 'First day this rate applies' }),
-      check('all past time', r.all, v => { r.all = v; }),
-      button('Save', async () => {
-        if (r.all && history.length > 0 && !confirm(`Use this rate for all of ${u.name}'s time, past included? Past amounts and profit will change.`)) return;
-        await api('PUT', `rates/${u.id}`, { billable: r.billable, cost: r.cost, from: r.all ? 'all' : r.from, tz });
-        await refresh(); say('Rates saved.', true);
-      }, 'link'),
-      history.length > 1 || (history[0] && history[0].from_day !== '2000-01-01') ? el('details', { className: 'menu rmenu ratehist' }, el('summary', {}, `History (${history.length})`),
-        el('div', {}, history.map(h => el('div', { className: 'bar' },
-          el('span', {}, h.from_day === '2000-01-01' ? 'Before that' : `From ${h.from_day}`), el('span', { className: 'muted' }, `${money(h.billable)} / ${money(h.cost)}`),
-          history.length > 1 ? button('Remove', async () => {
-            if (!confirm(`Remove the rate that starts ${h.from_day}? That time goes back to the rate before it.`)) return;
-            await api('DELETE', `rates/${u.id}`, { from: h.from_day });
-            await refresh();
-          }, 'link') : null)))) : null);
-  };
-  const rows = data.users.map(u => {
-    const mayChange = u.role !== 'owner' && u.id !== me.id; // admins manage everyone but the owner and themselves
-    return [el('span', { className: u.active ? '' : 'muted' }, u.name, el('span', { className: 'idtag', title: 'Permanent ID (also in exports)' }, `ID ${u.id}`)), u.email,
-      el('span', { className: u.active ? 'pill' : 'pill off' }, u.active ? 'Active' : 'Inactive'),
-      mayChange ? select([['admin', 'Admin'], ['member', 'Member']], u.role, role => save(u, { role })())
-        : el('span', { className: `pill ${u.role}` }, u.role[0].toUpperCase() + u.role.slice(1)),
-      ...(me.can_rates ? [rateCell(u)] : []),
-      ...(owner ? [check('Sees rates', u.can_rates, v => save(u, { can_rates: v })())] : []),
-      mayChange ? button(u.active ? 'Deactivate' : 'Reactivate', save(u, { active: !u.active }), 'link') : ''];
+  const rateOf = u => data.rates?.find(x => x.user_id === u.id) || {};
+  const groupsOf = u => data.group_members.filter(m => m.user_id === u.id).map(m => m.group_id);
+  const shown = data.users.filter(u => {
+    const r = rateOf(u);
+    if (f.status !== 'all' && (f.status === 'active') !== !!u.active) return false;
+    if (f.billable && (f.billable === 'set') !== (r.billable > 0)) return false;
+    if (f.cost && (f.cost === 'set') !== (r.cost > 0)) return false;
+    if (f.role === 'project' ? !managesProjects(u.id) : f.role === 'team' ? !managesPeople(u.id) : f.role && u.role !== f.role) return false;
+    if (f.group && !groupsOf(u).includes(+f.group)) return false;
+    const q = f.q.toLowerCase();
+    return !q || u.name.toLowerCase().includes(q) || (u.email || '').toLowerCase().includes(q);
   });
-  return [card(el('div', { className: 'bar' },
+  // Rate cell: the current rate and a "Change" box. A new rate starts on a chosen day; earlier time keeps its rate.
+  const rateCell = (u, field) => {
+    const history = (data.rate_history || []).filter(x => x.user_id === u.id);
+    const current = rateOf(u);
+    const r = { value: current[field] ?? '', from: iso(new Date()), all: !history.length };
+    const usd = n => n === null || n === undefined || n === '' ? '-' : `$${Number(n).toFixed(2)}`;
+    return el('div', { className: 'ratebox' }, el('span', { className: 'rateval' }, usd(current[field])),
+      el('details', { className: 'menu ratechange' }, el('summary', {}, 'Change'),
+        el('div', {},
+          el('b', {}, `${field === 'billable' ? 'Billable' : 'Cost'} rate for ${u.name}`),
+          el('label', {}, 'USD per hour', input(r.value, v => r.value = v, { type: 'number', min: 0, step: '0.01', style: 'width:100px' })),
+          el('label', {}, 'Starting', input(r.from, v => r.from = v, { type: 'date' })),
+          check('Apply to all past time too', r.all, v => { r.all = v; }),
+          button('Save', async () => {
+            if (r.all && history.length && !confirm(`Use this rate for all of ${u.name}'s time, past included? Past amounts will change.`)) return;
+            const both = { billable: current.billable ?? '', cost: current.cost ?? '', [field]: r.value };
+            await api('PUT', `rates/${u.id}`, { ...both, from: r.all ? 'all' : r.from, tz: -new Date().getTimezoneOffset() });
+            await refresh(); say('Rate saved.', true);
+          }, 'primary'),
+          history.length > 1 || (history[0] && history[0].from_day !== '2000-01-01') ? el('div', { className: 'ratehist' }, el('div', { className: 'muted small' }, 'History'),
+            history.map(h => el('div', {}, el('span', {}, h.from_day === '2000-01-01' ? 'Before that' : `From ${h.from_day}`),
+              el('span', { className: 'muted' }, usd(h[field])),
+              history.length > 1 ? button('Remove', async () => {
+                if (!confirm(`Remove the rates that start ${h.from_day}? That time goes back to the rates before it.`)) return;
+                await api('DELETE', `rates/${u.id}`, { from: h.from_day }); await refresh();
+              }, 'link') : null))) : null)));
+  };
+  const util = data.utilization || { hours: 40, weekly: {} };
+  const rows = shown.map(u => {
+    const mayChange = u.role !== 'owner' && u.id !== me.id; // admins manage everyone but the owner and themselves
+    const others = data.users.filter(x => x.active && x.id !== u.id).map(x => [x.id, x.name]);
+    const more = el('details', { className: 'menu' }, el('summary', { title: 'More actions' }, '⋮'), el('div', { className: 'menuwide' },
+      mayChange ? button(u.role === 'admin' ? 'Make member' : 'Make admin', save(u, { role: u.role === 'admin' ? 'member' : 'admin' }), 'link') : null,
+      owner && u.id !== me.id ? button(u.can_rates ? 'Hide rates from them' : 'Let them see rates', save(u, { can_rates: !u.can_rates }), 'link') : null,
+      el('label', { className: 'small' }, 'Work capacity', el('input', { type: 'number', min: 0, step: 'any', value: util.weekly[u.id] ?? '', placeholder: String(util.hours),
+        style: 'width:60px', onchange: guard(async e => { data.utilization = await api('PUT', 'utilization', { user_id: u.id, weekly: e.target.value }); await render(); }) }), 'h a week'),
+      el('div', { className: 'muted small' }, 'Team manager of (one by one):'),
+      chooser('People they manage', data.team_managers.filter(m => m.manager_id === u.id).map(m => m.user_id), others,
+        user_ids => api('PUT', `team/${u.id}`, { user_ids }), 'Nobody'),
+      mayChange ? button(u.active ? 'Deactivate' : 'Reactivate', save(u, { active: !u.active }), 'link danger') : null));
+    return el('div', { className: 'trow' },
+      el('div', { className: 'tname' + (u.active ? '' : ' gone') }, u.name, u.id === me.id ? el('span', { className: 'muted' }, ' (you)') : null,
+        el('span', { className: 'idtag', title: 'Permanent ID (also in exports)' }, `ID ${u.id}`)),
+      el('div', { className: 'temail' }, u.email || ''),
+      money ? el('div', { className: 'trate' }, rateCell(u, 'billable')) : null,
+      money ? el('div', { className: 'trate' }, rateCell(u, 'cost')) : null,
+      el('div', { className: 'trole' }, el('span', { className: `rbadge ${u.role}` }, u.role[0].toUpperCase() + u.role.slice(1)),
+        managesProjects(u.id) ? el('span', { className: 'rbadge soft' }, 'Project manager') : null,
+        managesPeople(u.id) ? el('span', { className: 'rbadge soft' }, 'Team manager') : null,
+        u.can_rates && u.role !== 'owner' ? el('span', { className: 'rbadge soft', title: 'Can see rates and amounts' }, '$') : null),
+      el('div', { className: 'tgroup' }, chooser('Groups', groupsOf(u), data.groups.map(g => [g.id, g.name]), async ids => {
+        const before = groupsOf(u);
+        for (const g of data.groups) {
+          const had = before.includes(g.id), has = ids.includes(g.id);
+          if (had === has) continue;
+          const members = data.group_members.filter(m => m.group_id === g.id).map(m => m.user_id);
+          await api('PUT', `groups/${g.id}`, { user_ids: has ? [...members, u.id] : members.filter(x => x !== u.id) });
+        }
+      }, '⊕ Group')),
+      el('div', { className: 'tmore' }, more));
+  });
+  const opt = (value, set, options) => select(options, value, v => { set(v); return render(); });
+  const filterBar = el('div', { className: 'card filterbar' },
+    el('span', { className: 'flabel' }, 'Filter'),
+    opt(f.status, v => f.status = v, [['active', 'Active'], ['inactive', 'Inactive'], ['all', 'All']]),
+    money ? opt(f.billable, v => f.billable = v, [['', 'Billable rate'], ['set', 'Has billable rate'], ['none', 'No billable rate']]) : null,
+    money ? opt(f.cost, v => f.cost = v, [['', 'Cost rate'], ['set', 'Has cost rate'], ['none', 'No cost rate']]) : null,
+    opt(f.role, v => f.role = v, [['', 'Role'], ['owner', 'Owner'], ['admin', 'Admin'], ['member', 'Member'], ['project', 'Project manager'], ['team', 'Team manager']]),
+    opt(f.group, v => f.group = v, [['', 'Group'], ...data.groups.map(g => [g.id, g.name])]),
+    el('span', { className: 'spacer' }),
+    el('input', { type: 'search', className: 'search', placeholder: 'Search by name or email', value: f.q,
+      oninput: e => { f.q = e.target.value; clearTimeout(f.t); f.t = setTimeout(() => render().then(() => $('main').querySelector('.filterbar .search')?.focus()), 250); } }));
+  const exportCsv = () => download('Amplify_Time_Team.csv', [['ID', 'Name', 'Email', 'Role', 'Status', 'Groups', 'Project manager', 'Team manager'],
+    ...shown.map(u => [String(u.id), u.name, u.email || '', u.role, u.active ? 'Active' : 'Inactive',
+      groupsOf(u).map(id => data.groups.find(g => g.id === id)?.name).join(', '), managesProjects(u.id) ? 'Yes' : 'No', managesPeople(u.id) ? 'Yes' : 'No'])]);
+  const addForm = addingMember ? enterKey(el('div', { className: 'card bar addmember' },
     input(newUser.name, v => newUser.name = v, { placeholder: 'Name' }),
     input(newUser.email, v => newUser.email = v, { placeholder: 'Email', type: 'email' }),
     select([['member', 'Member'], ['admin', 'Admin']], newUser.role, v => newUser.role = v),
-    button('Add new member', async () => {
+    button('Add', async () => {
       await api('POST', 'users', newUser);
       Object.assign(newUser, { name: '', email: '', role: 'member' });
+      addingMember = false;
       await refresh();
-    }, 'primary'))),
-  card(table(['Name', 'Email', 'Status', 'Role', ...(me.can_rates ? ['Rates per hour (USD)'] : []), ...(owner ? ['Rate access'] : []), ''], rows)),
-  card(el('div', { className: 'bar head' }, 'What each role can do'),
-    el('div', { className: 'note' },
-      el('div', {}, el('b', {}, 'Member: '), 'tracks their own time and sees their own reports.'),
-      el('div', {}, el('b', {}, 'Manager: '), 'a member who also sees and approves time for the people or projects they are given below.'),
-      el('div', {}, el('b', {}, 'Admin: '), 'sees everyone’s time, approves weeks, and manages people, roles, projects and clients.'),
-      el('div', {}, el('b', {}, 'Owner: '), 'everything an admin can do, and the only one who decides who sees rates.'),
-      el('div', {}, 'Deactivating someone signs them out at once and keeps their past hours in reports.'))),
-  teamManagers(), groupsCard()];
+    }, 'primary'),
+    button('Cancel', () => { addingMember = false; return render(); }, 'link'))) : null;
+  return [el('div', { className: 'bar righttop' }, el('span', { className: 'spacer' }),
+      button('Add new member', () => { addingMember = !addingMember; return render(); }, 'primary')),
+    addForm, filterBar,
+    el('div', { className: 'card tlist' },
+      el('div', { className: 'tbarhead' }, el('span', {}, `Members (${shown.length})`), button('Export ▾', exportCsv, 'link')),
+      el('div', { className: 'trow thead' }, el('div', { className: 'tname' }, 'Name'), el('div', { className: 'temail' }, 'Email'),
+        money ? el('div', { className: 'trate' }, 'Billable rate (USD)') : null, money ? el('div', { className: 'trate' }, 'Cost rate (USD)') : null,
+        el('div', { className: 'trole' }, 'Role'), el('div', { className: 'tgroup' }, 'Group'), el('div', { className: 'tmore' })),
+      rows.length ? rows : el('div', { className: 'note' }, 'Nobody matches these filters.')),
+    el('div', { className: 'note' }, 'Member: tracks their own time. Project and team managers also see and approve the time of their projects or people. ',
+      'Admin: sees everything and manages people, projects and clients. Owner: also decides who sees rates. Deactivating someone signs them out and keeps their past hours.')];
 }
 
-// A row of tick boxes that saves the whole selection each time one changes.
-function picker(chosen, people, save) {
-  return people.map(u => check(u.name, chosen.includes(u.id), async on => {
-    await save(on ? [...chosen, u.id] : chosen.filter(x => x !== u.id));
-    await refresh();
-  }));
+let groupSearch = '', newGroup = '';
+function groupsTab() {
+  const people = data.users.filter(u => u.active).map(u => [u.id, u.name]);
+  const q = groupSearch.toLowerCase();
+  const nameOf = id => data.users.find(u => u.id === id)?.name || '';
+  const shown = data.groups.filter(g => !q || g.name.toLowerCase().includes(q)
+    || data.group_members.some(m => m.group_id === g.id && nameOf(m.user_id).toLowerCase().includes(q)));
+  return [el('div', { className: 'bar righttop' },
+      el('input', { type: 'search', className: 'search', placeholder: 'Search by person or group name', value: groupSearch,
+        oninput: e => { groupSearch = e.target.value; clearTimeout(groupsTab.t); groupsTab.t = setTimeout(() => render().then(() => $('main').querySelector('.righttop .search')?.focus()), 250); } }),
+      el('span', { className: 'spacer' }),
+      enterKey(el('span', { className: 'addbox' }, input(newGroup, v => newGroup = v, { placeholder: 'Add new group' }),
+        button('Add', async () => { await api('POST', 'groups', { name: newGroup }); newGroup = ''; await refresh(); }, 'primary')))),
+    el('div', { className: 'card tlist' },
+      el('div', { className: 'tbarhead' }, el('span', {}, `Groups (${shown.length})`), button('Export ▾', () => download('Amplify_Time_Groups.csv',
+        [['ID', 'Group', 'Members', 'Team managers'], ...shown.map(g => [String(g.id), g.name,
+          data.group_members.filter(m => m.group_id === g.id).map(m => nameOf(m.user_id)).join(', '),
+          (data.group_managers || []).filter(m => m.group_id === g.id).map(m => nameOf(m.user_id)).join(', ')])]), 'link')),
+      el('div', { className: 'trow thead' }, el('div', { className: 'gname' }, 'Name'), el('div', { className: 'gaccess' }, 'Access'),
+        el('div', { className: 'gmanager' }, 'Assigned team manager'), el('div', { className: 'gact' })),
+      shown.length ? shown.map(g => el('div', { className: 'trow' },
+        el('div', { className: 'gname' }, g.name, el('span', { className: 'idtag' }, `ID ${g.id}`)),
+        el('div', { className: 'gaccess' }, chooser('Who is in this group', data.group_members.filter(m => m.group_id === g.id).map(m => m.user_id), people,
+          user_ids => api('PUT', `groups/${g.id}`, { user_ids }), '⊕ Add people')),
+        el('div', { className: 'gmanager' }, chooser('Sees and approves this group’s time', (data.group_managers || []).filter(m => m.group_id === g.id).map(m => m.user_id), people,
+          manager_ids => api('PUT', `groups/${g.id}`, { manager_ids }), '⊕ Assigned team manager')),
+        el('div', { className: 'gact' },
+          el('button', { type: 'button', className: 'iconbtn', title: 'Rename', textContent: '✎', onclick: guard(async () => {
+            const name = prompt('Group name', g.name); if (name && name !== g.name) { await api('PUT', `groups/${g.id}`, { name }); await refresh(); } }) }),
+          el('button', { type: 'button', className: 'iconbtn', title: 'Delete group', textContent: '✕', onclick: guard(async () => {
+            if (!confirm(`Delete the group ${g.name}? The people and their time stay; only the group goes.`)) return;
+            await api('DELETE', `groups/${g.id}`); await refresh(); }) }))))
+        : el('div', { className: 'note' }, groupSearch ? 'No groups match.' : 'No groups yet.')),
+    el('div', { className: 'note' }, 'A group’s assigned team manager sees and approves the time of everyone in that group.')];
 }
-let managerId = '';
-function teamManagers() {
-  const active = data.users.filter(u => u.active);
-  const chosen = data.team_managers.filter(m => m.manager_id == managerId).map(m => m.user_id);
-  return card(el('div', { className: 'bar head' }, 'Team managers (see and approve their people’s time)'),
-    el('div', { className: 'bar' }, select(active.map(u => [u.id, u.name]), managerId,
-      v => { managerId = v; return render(); }, 'Choose a manager')),
-    managerId ? el('div', { className: 'bar' }, 'Manages:', picker(chosen, active.filter(u => u.id != managerId),
-      user_ids => api('PUT', `team/${managerId}`, { user_ids }))) : null);
-}
-function groupsCard() {
-  let name = '';
-  return card(el('div', { className: 'bar head' }, 'Groups'),
-    el('div', { className: 'bar' }, input('', v => name = v, { placeholder: 'New group' }),
-      button('Add group', async () => { await api('POST', 'groups', { name }); await refresh(); })),
-    data.groups.map(g => el('div', { className: 'row' }, el('strong', { className: 'grow' }, g.name),
-      picker(data.group_members.filter(m => m.group_id === g.id).map(m => m.user_id), data.users.filter(u => u.active),
-        user_ids => api('PUT', `groups/${g.id}`, { user_ids })))));
+
+// Reminders: "If [people] track [less] than [their work capacity] on a [weekly] basis, send [them] a reminder".
+const blankRule = () => ({ everyone: true, users: [], groups: [], compare: 'less', amount: 'capacity', period: 'weekly', to: 'them', email: true, slack: false, on: true });
+let ruleDraft = blankRule();
+function remindersTab() {
+  const rules = data.reminders || [];
+  const saveAll = async list => { data.reminders = await api('PUT', 'reminders', { reminders: list }); await render(); };
+  const whoText = r => r.everyone ? 'Everyone' : [...r.groups.map(id => `${data.groups.find(g => g.id === id)?.name || '?'} group`),
+    ...r.users.map(id => data.users.find(u => u.id === id)?.name || '?')].join(', ') || '(choose people)';
+  const amountText = r => r.amount === 'capacity' ? 'their work capacity' : `${r.amount}h`;
+  const toText = { them: 'them', admins: 'admins', managers: 'their team managers' };
+  const byText = r => [r.email && 'email', r.slack && 'Slack'].filter(Boolean).join(' and ') || 'nothing yet';
+  const sentence = r => ['If ', el('b', {}, whoText(r)), ' tracks ', el('b', {}, r.compare === 'less' ? 'less' : 'more'), ' than ', el('b', {}, amountText(r)),
+    ' on a ', el('b', {}, r.period), ' basis, send ', el('b', {}, toText[r.to]), ' a reminder by ', el('b', {}, byText(r)), '.'];
+  const d = ruleDraft;
+  const whoPick = el('details', { className: 'menu chooser' }, el('summary', { className: 'addlink' }, whoText(d) + ' ▾'), el('div', {},
+    check('Everyone', d.everyone, v => { d.everyone = v; return render(); }),
+    data.groups.length ? el('div', { className: 'muted small' }, 'Groups') : null,
+    data.groups.map(g => check(g.name, d.groups.includes(g.id), v => { d.groups = v ? [...d.groups, g.id] : d.groups.filter(x => x !== g.id); d.everyone = false; return render(); })),
+    el('div', { className: 'muted small' }, 'People'),
+    data.users.filter(u => u.active).map(u => check(u.name, d.users.includes(u.id), v => { d.users = v ? [...d.users, u.id] : d.users.filter(x => x !== u.id); d.everyone = false; return render(); }))));
+  const pick = (value, set, options) => select(options, value, v => { set(v); return render(); });
+  const builder = el('div', { className: 'rulebuilder' },
+    'If', whoPick, 'tracks', pick(d.compare, v => d.compare = v, [['less', 'Less'], ['more', 'More']]), 'than',
+    pick(d.amount === 'capacity' ? 'capacity' : 'hours', v => d.amount = v === 'capacity' ? 'capacity' : 8, [['capacity', 'Their work capacity'], ['hours', 'A number of hours']]),
+    d.amount === 'capacity' ? null : el('span', {}, input(d.amount, v => d.amount = v, { type: 'number', min: 0.5, step: 0.5, style: 'width:70px' }), 'h'),
+    'on a', pick(d.period, v => d.period = v, [['daily', 'Daily'], ['weekly', 'Weekly'], ['monthly', 'Monthly']]), 'basis, send',
+    pick(d.to, v => d.to = v, [['them', 'Them'], ['managers', 'Their team managers'], ['admins', 'Admins']]), 'a reminder by',
+    check('Email', d.email, v => { d.email = v; }), check('Slack', d.slack, v => { d.slack = v; }),
+    button('Add', async () => {
+      if (!d.everyone && !d.users.length && !d.groups.length) throw new Error('Choose who the reminder is about.');
+      if (!d.email && !d.slack) throw new Error('Tick email, Slack or both.');
+      await saveAll([...rules, { ...d, amount: d.amount === 'capacity' ? 'capacity' : Number(d.amount) }]);
+      ruleDraft = blankRule();
+    }, 'primary'));
+  return [card(
+    rules.length ? el('div', { className: 'rules' }, rules.map((r, i) => el('div', { className: 'rule' + (r.on ? '' : ' off') },
+      el('span', { className: 'grow' }, ...sentence(r)),
+      check('On', r.on, v => saveAll(rules.map((x, j) => j === i ? { ...x, on: v } : x))),
+      button('Remove', () => saveAll(rules.filter((_, j) => j !== i)), 'link'))))
+      : el('div', { className: 'empty' }, el('div', { className: 'emptyicon' }, '⏰'), el('b', {}, 'No reminders yet'), el('div', { className: 'muted' }, 'Create reminders to keep work on track.')),
+    builder),
+  el('div', { className: 'note' }, 'Checked at 9am (the Notifications screen’s timezone) for the day, week or month that just ended. ',
+    'Work capacity is each person’s weekly hours (Team ⋮ menu, or the Utilization card), split across weekdays for daily and monthly reminders. ',
+    'Email and Slack must be set up on the Notifications screen.')];
 }
 
 // Clients and Tags: one screen each, laid out like Clockify's (show / search on the left, add on the right, then the list).
@@ -1616,7 +1857,7 @@ async function signIn(why = {}) {
   drawing++;
   data = null; view = 'tracker'; draft = blank(); editing = null; projectForm = null; reportTab = 'summary';
   Object.assign(filters, { user: '', group: '', client: '', project: '', tag: '', billable: '', q: '' });
-  managerId = ''; savedId = ''; auditWho = ''; Object.assign(saveForm, { name: '', shared: false }); Object.assign(upload, { csv: '', result: null });
+  savedId = ''; auditWho = ''; Object.assign(saveForm, { name: '', shared: false }); Object.assign(upload, { csv: '', result: null });
   $('nav').replaceChildren(); $('who').replaceChildren();
   if (hosted()) {
     const stranger = why.code === 'not_member'; // signed in, but not on the Team screen
