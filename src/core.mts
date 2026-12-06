@@ -163,7 +163,7 @@ async function fetchEntries(db: Db, user: any, q: any) {
     args.push(`%${String(q.q).replace(/[\\%_]/g, "\\$&")}%`);
   }
   const found = await db.rows(
-    `select e.*, u.name "user", u.email, p.name project, p.color, c.name client, k.name task
+    `select e.*, u.name "user", u.email, p.name project, p.color, p.client_id, c.name client, k.name task
      from entries e join users u on u.id=e.user_id left join projects p on p.id=e.project_id
      left join clients c on c.id=p.client_id left join tasks k on k.id=e.task_id
      where ${where.join(" and ")} order by e.start desc, e.id desc`,
@@ -176,8 +176,17 @@ async function fetchEntries(db: Db, user: any, q: any) {
       found.map((e) => e.id));
     for (const t of linked) tags.set(t.entry_id, [...(tags.get(t.entry_id) || []), t]);
   }
-  const rates = new Map<number, any>();
-  if (user.can_rates) for (const r of await db.rows("select * from rates")) rates.set(r.user_id, r);
+  // Each person's rates over time, oldest first: an entry uses the last one that started on or before its day.
+  const rates = new Map<number, any[]>();
+  if (user.can_rates) {
+    for (const r of await db.rows("select * from rate_history order by user_id, from_day")) rates.set(r.user_id, [...(rates.get(r.user_id) || []), r]);
+  }
+  const rateOn = (id: number, day: string) => {
+    const list = rates.get(id) || [];
+    let found: any = {};
+    for (const r of list) if (r.from_day <= day) found = r;
+    return found;
+  };
   for (const e of found) {
     const mine = tags.get(e.id) || [];
     e.tag_ids = mine.map((t) => t.id);
@@ -185,7 +194,7 @@ async function fetchEntries(db: Db, user: any, q: any) {
     e.seconds = seconds(e, q.round === "1");
     if (!isAdmin(user) && e.user_id !== user.id) e.email = ""; // managers see names, not addresses
     if (user.can_rates) { // money fields do not exist at all for anyone else
-      const r = rates.get(e.user_id) || {};
+      const r = rateOn(e.user_id, e.day);
       const hours = e.seconds / 3600;
       e.billable_rate = r.billable || 0;
       e.cost_rate = r.cost || 0;
@@ -292,14 +301,18 @@ async function exportRows(db: Db, found: any[], money: boolean): Promise<[string
   const head = ["Project", "Client", "Description", "Task", "User", "Group", "Email", "Tags", "Billable",
     "Start Date", "Start Time", "End Date", "End Time", "Duration (h)", "Duration (decimal)",
     ...(money ? ["Billable Rate (USD)", "Billable Amount (USD)", "Cost Rate (USD)", "Cost Amount (USD)"] : []),
-    "ONE | Requester", "ONE | Delivery Area"];
+    "ONE | Requester", "ONE | Delivery Area",
+    // Permanent IDs from this app's database (and Clockify's own entry ID), after Clockify's columns so its layout is kept.
+    "Entry ID", "Clockify ID", "User ID", "Project ID", "Client ID", "Task ID", "Tag IDs"];
+  const id = (v: any) => (v === null || v === undefined ? "" : String(v)); // text, so a CSV shows 12, not 12.00
   const round2 = (n: number) => Math.round(n * 100) / 100;
   const lines = found.map((e) => [ // newest first, as Clockify does
     e.project, e.client, e.description, e.task, e.user, (groups.get(e.user_id) || []).join(", "), e.email,
     e.tags.join(", "), e.billable ? "Yes" : "No", ...clock(e.start, e.tz), ...clock(e.end, e.tz),
     hms(e.seconds), round2(e.seconds / 3600),
     ...(money ? [e.billable_rate, e.amount, e.cost_rate, e.cost].map((v) => round2(Number(v))) : []),
-    e.requester, e.area]);
+    e.requester, e.area,
+    id(e.id), id(e.clockify_id), id(e.user_id), id(e.project_id), id(e.client_id), id(e.task_id), (e.tag_ids || []).join(", ")]);
   return [head, lines];
 }
 
@@ -761,7 +774,10 @@ async function bootstrap(db: Db, user: any) {
     }
     data.project_seconds = hours;
   }
-  if (user.can_rates) data.rates = await db.rows("select * from rates");
+  if (user.can_rates) {
+    data.rates = await db.rows("select * from rates");
+    data.rate_history = await db.rows("select * from rate_history order by user_id, from_day desc");
+  }
   return data;
 }
 
@@ -896,13 +912,32 @@ async function api(db: Db, user: any, method: string, parts: string[], q: any, b
   if (route === "POST projects") return saveProject(db, user, null, body);
   if (route === "PUT projects" && ident) return saveProject(db, user, ident, body);
   if (route === "POST users" || (route === "PUT users" && ident)) return saveUser(db, user, method, ident, body);
-  if (route === "PUT rates" && ident) {
+  if ((route === "PUT rates" || route === "DELETE rates") && ident) {
     if (!user.can_rates) throw new Fail(403, "You do not have access to rates.");
-    await db.run(
-      `insert into rates(user_id,billable,cost) values(?,?,?)
-       on conflict(user_id) do update set billable=excluded.billable, cost=excluded.cost`,
-      ident, number(body.billable), number(body.cost));
-    await log(db, user, "Changed rates", ident); // the amounts themselves are not written down
+    if (!(await db.one("select 1 from users where id=?", ident))) throw new Fail(404, "Person not found.");
+    // `from`: the first day the rate applies ("all" = all time, replacing every earlier rate). Default: today,
+    // or all time when the person has no rate yet, so past amounts never change by surprise.
+    const any = await db.one("select 1 from rate_history where user_id=?", ident);
+    const raw = String(body.from ?? (route === "DELETE rates" ? "" : any ? localDay(now(), int(body.tz ?? 0)) : "all"));
+    const from = raw === "all" ? "2000-01-01" : raw;
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(from)) throw new Fail(400, "Choose the date the rate starts.");
+    if (route === "DELETE rates") {
+      await db.run("delete from rate_history where user_id=? and from_day=?", ident, from);
+      await log(db, user, `Removed a rate that started ${from}`, ident);
+    } else {
+      if (raw === "all") await db.run("delete from rate_history where user_id=?", ident);
+      await db.run(`insert into rate_history(user_id,from_day,billable,cost) values(?,?,?,?)
+        on conflict(user_id,from_day) do update set billable=excluded.billable, cost=excluded.cost`,
+        ident, from, number(body.billable), number(body.cost));
+      await log(db, user, raw === "all" ? "Changed rates: for all time" : `Changed rates: from ${from}`, ident); // never the amounts
+    }
+    // `rates` keeps the rate in use today, for the Team screen.
+    const current = await db.one("select * from rate_history where user_id=? and from_day<=? order by from_day desc limit 1", ident, localDay(now(), 0))
+      ?? await db.one("select * from rate_history where user_id=? order by from_day limit 1", ident);
+    if (current) {
+      await db.run(`insert into rates(user_id,billable,cost) values(?,?,?)
+        on conflict(user_id) do update set billable=excluded.billable, cost=excluded.cost`, ident, current.billable, current.cost);
+    } else await db.run("delete from rates where user_id=?", ident);
     return {};
   }
   throw new Fail(404, "Not found.");

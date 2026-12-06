@@ -318,3 +318,48 @@ table.timesheet{font-size:12px}
   padding:10px 14px;border-radius:4px;box-shadow:0 4px 14px rgba(0,0,0,.25);font-size:13px}
 #update button{background:#03a9f4;border:0;color:#fff;height:30px}
 @media print{#update{display:none}}
+/* Permanent IDs, shown quietly next to names */
+.idtag{margin-left:10px;font-size:11px;color:#a0acb4;font-variant-numeric:tabular-nums;white-space:nowrap}
+/* Rates that change over time (Team screen) */
+.ratecell{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
+.ratecell input[type=number]{width:80px}
+.ratehist{flex-basis:100%;font-size:12px;color:#5d6d78}
+.ratehist summary{cursor:pointer}
+.ratehist div{display:flex;gap:10px;align-items:center;padding:2px 0}
+/* Retainers */
+.stats.inline{display:flex;gap:10px;margin:0}
+.stats.inline .stat{padding:8px 14px;min-width:110px}
+.stats.inline .big{font-size:18px}
+.monthlabel{display:inline-flex;align-items:center;height:32px;padding:0 14px;border:1px solid #ccd5db;margin-left:-1px;background:#fff;font-size:13px;white-space:nowrap}
+.retcol{width:110px;padding:0 10px;font-variant-numeric:tabular-nums}
+.retbar{width:220px;padding:0 10px;flex-direction:column;align-items:flex-start!important;justify-content:center;gap:4px}
+.retbar .progress{width:100%}
+.retact{width:150px;padding:0 10px;gap:8px}
+.caret{width:18px;color:#5d6d78;text-decoration:none!important}
+.retdetail{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:14px;padding:10px 16px 14px 46px;background:#fafcfd;border-top:1px solid #e4eaee}
+.retsub .muted{margin-bottom:4px;text-transform:uppercase;letter-spacing:.3px;font-size:10px}
+.retline{display:flex;justify-content:space-between;gap:10px;padding:2px 0;font-size:12px}
+@media (max-width:799px){.retcol,.retbar,.retact{width:auto}.retdetail{padding-left:16px}}
+/* Client report: AmplifyOps colours (Iron Slate, Cyber Teal, Graphite Blue), Poppins headings, Inter text */
+.clientreport{background:#fff;border:1px solid #e4eaee;max-width:900px;margin:0 auto;font-family:Inter,'Open Sans',system-ui,sans-serif;color:#2A2E35}
+.crhead{background:#2A2E35;color:#F4F5F7;display:flex;justify-content:space-between;align-items:center;padding:16px 28px;font-size:13px;letter-spacing:.4px}
+.crbrand{font-family:Poppins,Inter,sans-serif;font-weight:700;font-size:18px;color:#fff;border-left:4px solid #00B8D4;padding-left:10px}
+.crbody{padding:24px 28px 28px}
+.crbody h1{font-family:Poppins,Inter,sans-serif;font-weight:700;font-size:26px;margin:0}
+.crsub{color:#546E7A;margin:4px 0 18px}
+.crstats{display:flex;gap:12px;margin-bottom:22px;flex-wrap:wrap}
+.crstats div{flex:1;min-width:130px;background:#F4F5F7;border-top:3px solid #00B8D4;padding:10px 14px}
+.crstats small{display:block;color:#546E7A;font-size:11px;text-transform:uppercase;letter-spacing:.4px}
+.crstats b{font-family:Poppins,Inter,sans-serif;font-size:22px;font-weight:600}
+.clientreport section{margin-bottom:20px;break-inside:avoid}
+.clientreport h3{font-family:Poppins,Inter,sans-serif;font-size:14px;font-weight:600;margin:0 0 8px;color:#2A2E35;border-bottom:2px solid #00B8D4;padding-bottom:4px;display:inline-block}
+.clientreport table{width:100%;border-collapse:collapse;font-size:12px}
+.clientreport th{text-align:left;color:#546E7A;font-weight:500;font-size:11px;text-transform:uppercase;letter-spacing:.3px;padding:6px 8px;border-bottom:1px solid #d5dde2;background:none}
+.clientreport td{padding:6px 8px;border-bottom:1px solid #eef1f3}
+.clientreport .num{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
+.crtotal td{font-weight:600;border-top:2px solid #2A2E35;border-bottom:0}
+.crgrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:0 24px}
+.crentries td:nth-child(1){white-space:nowrap}
+.crfoot{margin-top:24px;color:#546E7A;font-size:11px;border-top:1px solid #eef1f3;padding-top:10px}
+@media print{.clientreport{border:0;max-width:none}.crentries tr{break-inside:avoid}}
+.retrow .ewhat{flex-wrap:nowrap;align-items:center}.retrow .ewhat>span:nth-child(3){white-space:nowrap;overflow:hidden;text-overflow:ellipsis}

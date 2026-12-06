@@ -327,7 +327,29 @@ export async function sync(db: Db, days: number, push: boolean) {
     }
     left = (await db.one(`select count(*)::int n from entries where clockify_id is null and "end" is not null and day>=?`, fromDay)).n;
   }
-  const result = { at: Math.floor(Date.now() / 1000), days, pulled: fresh.length, matched: adopt.length, updated, removed, sent, waiting: left, pushed: push, skipped, error, extra: extra.slice(0, 300) };
+  // ---- match check: hours per person per week, here and in Clockify, for whole weeks the sync looked at ----
+  const weekOf = (day: string) => { const d = new Date(day + "T12:00:00Z"); d.setUTCDate(d.getUTCDate() - d.getUTCDay()); return d.toISOString().slice(0, 10); };
+  const firstWeek = (() => { const w = weekOf(fromDay); return w < fromDay ? new Date(Date.parse(w + "T12:00:00Z") + 7 * 86400e3).toISOString().slice(0, 10) : w; })();
+  const tally = new Map<string, { week: string; user_id: number; here: number; theirs: number }>();
+  const add = (user_id: number, day: string, secs: number, side: "here" | "theirs") => {
+    const week = weekOf(day);
+    if (week < firstWeek) return;
+    const k = `${week}|${user_id}`;
+    if (!tally.has(k)) tally.set(k, { week, user_id, here: 0, theirs: 0 });
+    tally.get(k)![side] += secs;
+  };
+  for (const w of theirList) add(w.owner, w.day, w.end - w.start, "theirs");
+  for (const r of await db.rows(`select user_id, day, sum("end"-start)::bigint secs from entries where "end" is not null and day>=? group by user_id, day`, firstWeek)) {
+    if (matched.has(r.user_id)) add(r.user_id, r.day, Number(r.secs), "here");
+  }
+  const nameOf = new Map((await db.rows("select id,name from users")).map((u) => [u.id, u.name]));
+  const compare = [...new Set([...tally.values()].map((t) => t.week))].sort().reverse().map((week) => {
+    const people = [...tally.values()].filter((t) => t.week === week)
+      .map((t) => ({ ...t, name: nameOf.get(t.user_id) || "", diff: t.here - t.theirs })).sort((a, b) => a.name.localeCompare(b.name));
+    return { week, here: people.reduce((n, p) => n + p.here, 0), theirs: people.reduce((n, p) => n + p.theirs, 0),
+      off: people.filter((p) => Math.abs(p.diff) >= 60) }; // under a minute is rounding, not a difference
+  });
+  const result = { at: Math.floor(Date.now() / 1000), compare, days, pulled: fresh.length, matched: adopt.length, updated, removed, sent, waiting: left, pushed: push, skipped, error, extra: extra.slice(0, 300) };
   await save(db, "clockify_sync", JSON.stringify(result));
   return result;
 }

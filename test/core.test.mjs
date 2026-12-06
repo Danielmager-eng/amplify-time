@@ -59,6 +59,27 @@ test("members never receive rates", async () => {
   assert.deepEqual([found[0].amount, found[0].cost], [75, 30]); // 20 min rounds up to 30
 });
 
+test("rates change from a date, and past time keeps the old rate", async () => {
+  const day = (n) => new Date(Date.now() - n * 86400e3).toISOString().slice(0, 10);
+  await call(CALEB, "PUT", `rates/${ids[RUTH]}`, { billable: 100, cost: 40 }); // first rate: all time
+  await call(RUTH, "POST", "entries", entry(10, { end: entry(10).start + 3600 }));
+  await call(RUTH, "POST", "entries", entry(0, { end: entry(0).start + 3600 }));
+  const amounts = async () => (await call(DANIEL, "GET", `entries?user=${ids[RUTH]}`))[1].map((e) => [e.amount, e.cost]);
+  assert.deepEqual(await amounts(), [[100, 40], [100, 40]]);
+  assert.equal(await status(CALEB, "PUT", `rates/${ids[RUTH]}`, { billable: 150, cost: 60, from: day(3) }), 200);
+  assert.deepEqual(await amounts(), [[150, 60], [100, 40]]); // newest first: only time from that day on changes
+  const boot = (await call(DANIEL, "GET", "bootstrap"))[1];
+  assert.deepEqual(boot.rates.find((r) => r.user_id === ids[RUTH]).billable, 150); // today's rate
+  assert.deepEqual(boot.rate_history.filter((r) => r.user_id === ids[RUTH]).map((r) => r.from_day), [day(3), "2000-01-01"]);
+  assert.equal(await status(CALEB, "PUT", `rates/${ids[RUTH]}`, { billable: 1, from: "soon" }), 400);
+  assert.equal(await status(RUTH, "DELETE", `rates/${ids[RUTH]}`, { from: day(3) }), 403);
+  assert.equal(await status(CALEB, "DELETE", `rates/${ids[RUTH]}`, { from: day(3) }), 200);
+  assert.deepEqual(await amounts(), [[100, 40], [100, 40]]);
+  await call(CALEB, "PUT", `rates/${ids[RUTH]}`, { billable: 200, cost: 80, from: "all" }); // replaces every earlier rate
+  assert.deepEqual(await amounts(), [[200, 80], [200, 80]]);
+  assert.equal((await call(DANIEL, "GET", "bootstrap"))[1].rate_history.filter((r) => r.user_id === ids[RUTH]).length, 1);
+});
+
 test("members only see and change their own time", async () => {
   const ident = (await call(RUTH, "POST", "entries", entry()))[1].id;
   assert.deepEqual((await call(JAMES, "GET", `entries?user=${ids[RUTH]}`))[1], []);
@@ -222,6 +243,16 @@ test("export matches the Clockify layout and imports back", async () => {
 test("CSV formulas are neutralised", async () => {
   await call(RUTH, "POST", "entries", entry(0, { description: "=1+1" }));
   assert.ok((await call(RUTH, "GET", "export.csv"))[1].includes("'=1+1"));
+});
+
+test("exports carry every permanent ID, after Clockify's columns", async () => {
+  const made = (await call(RUTH, "POST", "entries", entry()))[1].id;
+  const [head, row] = (await call(RUTH, "GET", "export.csv"))[1].replace(/^\uFEFF/, "").trim().split(/\r?\n/).map((l) => l.split(","));
+  assert.deepEqual(head.slice(-7), ["Entry ID", "Clockify ID", "User ID", "Project ID", "Client ID", "Task ID", "Tag IDs"]);
+  assert.equal(head[0], "Project"); // Clockify's layout still starts the same way
+  const boot = (await call(RUTH, "GET", "bootstrap"))[1];
+  const p = boot.projects.find((x) => x.id === project);
+  assert.deepEqual(row.slice(-7), [String(made), "", String(ids[RUTH]), String(project), String(p.client_id), "", String(tag)]);
 });
 
 test("Excel export", async () => {
@@ -447,6 +478,13 @@ test("Clockify sync brings entries in once, matches imported ones, and sends new
     assert.equal(await status(RUTH, "POST", "clockify", { remove_extra: true }), 403);
     assert.deepEqual((await call(AVI, "POST", "clockify", { remove_extra: true }))[1], { removed: 1 });
     assert.equal((await call(AVI, "GET", "clockify"))[1].extra.length, 0);
+    // the match check compares each person's weekly hours here and in Clockify
+    const check = (await call(AVI, "POST", "clockify", { days: 30 }))[1].compare;
+    assert.ok(check.length >= 1);
+    for (const w of check) assert.deepEqual([w.here, w.off.length], [w.theirs, 0]); // everything matches after a sync
+    await call(RUTH, "POST", "entries", { description: "only here", project_id: project, tag_ids: [tag], start: t0 + 60000, end: t0 + 63600, tz: 0 });
+    const off = (await call(AVI, "POST", "clockify", { days: 30 }))[1].compare.flatMap((w) => w.off);
+    assert.deepEqual(off.map((p) => [p.name, p.diff]), [[RUTH, 3600]]);
   } finally {
     Object.assign(clockify, real);
   }

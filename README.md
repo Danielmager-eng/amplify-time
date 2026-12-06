@@ -36,6 +36,21 @@ start and end time and remember their unique Clockify id, so nothing is copied t
 its edits and deletions are repeated here so the two match one for one. The code is in `src/clockify.mts`.
 
 To connect: generate an API key in Clockify as a workspace admin and paste it in on the Clockify screen.
+After each sync the Clockify screen shows a match check: each whole week's hours per person here against Clockify,
+with any difference of a minute or more flagged.
+
+## Rates, retainers and client reports
+
+- **Rates over time.** On the Team screen a new rate applies from a chosen day; earlier time keeps the rate it had.
+  "All past time" rewrites history instead. Each change is in the audit log (without the amounts).
+- **Retainers.** Each monthly retainer against its allocation: used, remaining, pace by workdays and a month-end
+  forecast, with a breakdown by person, Delivery Area, Requester and tag. Fixed-budget SoWs are listed below.
+- **Client report.** One client's month (hours by project against allocation, Delivery Area, Requester, tags and
+  an optional entry list), branded, ready for "Print / save as PDF".
+- **IDs.** Every person, client, project, task, tag, group and entry has a permanent ID. Exports carry the IDs after
+  Clockify's columns, and Export > "IDs and names" lists every ID with its name.
+
+Rates over time and the ID columns in exports are in the Netlify build only.
 
 ## Notifications (Netlify build only)
 

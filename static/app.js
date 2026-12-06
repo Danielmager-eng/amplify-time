@@ -361,7 +361,19 @@ async function reports() {
       if (!res.ok) throw new Error((await res.json()).error);
       saveFile(`Time_Report_${filters.from}_${filters.to}.xlsx`, URL.createObjectURL(await res.blob()));
     }, 'link'),
-    button('Print / save as PDF', () => window.print(), 'link')];
+    button('Print / save as PDF', () => window.print(), 'link'),
+    // Every list with its permanent ID and name (and what it belongs to), to join exports up in other tools.
+    button('IDs and names (CSV)', () => {
+      const name = (list, id) => list.find(x => x.id == id)?.name ?? '';
+      const rows = [['Type', 'ID', 'Name', 'Belongs to', 'Belongs to ID', 'Archived'],
+        ...data.clients.map(c => ['Client', String(c.id), c.name, '', '', live('clients', [c]).length ? 'No' : 'Yes']),
+        ...data.projects.map(p => ['Project', String(p.id), p.name, name(data.clients, p.client_id), String(p.client_id ?? ''), p.active ? 'No' : 'Yes']),
+        ...data.tasks.map(t => ['Task', String(t.id), t.name, name(data.projects, t.project_id), String(t.project_id), '']),
+        ...data.tags.map(t => ['Tag', String(t.id), t.name, '', '', live('tags', [t]).length ? 'No' : 'Yes']),
+        ...data.users.map(u => ['Person', String(u.id), u.name, '', '', u.active === 0 ? 'Yes' : 'No']),
+        ...(data.groups || []).map(g => ['Group', String(g.id), g.name, '', '', ''])];
+      download('Amplify_Time_IDs.csv', rows);
+    }, 'link')];
   const exports = menu('Export ▾', ...exportsList);
   // Saved reports: a named set of filters. A named range such as "This month" stays relative; other dates are kept as picked.
   const picked = data.reports.find(r => r.id == savedId);
@@ -682,7 +694,7 @@ async function projects() {
     return el('div', {}, `${hours.toFixed(2)}h of ${p.estimate_hours}h (${pct.toFixed(0)}%)${p.estimate_monthly ? ' this month' : ''}`,
       el('div', { className: 'progress' }, el('div', { style: `width:${Math.min(100, pct)}%;${pct > 100 ? 'background:#e53935' : ''}` })));
   };
-  const rows = data.projects.map(p => [el('span', {}, dot(p.color), p.name, p.active ? '' : ' (archived)'), p.client,
+  const rows = data.projects.map(p => [el('span', {}, dot(p.color), p.name, p.active ? '' : ' (archived)', el('span', { className: 'idtag', title: 'Permanent ID (also in exports)' }, `ID ${p.id}`)), p.client,
     p.private ? 'Private' : 'Public', ...(admin || data.managed.length
       ? [progress(p), mine(p) ? button('Edit', edit(p), 'link') : ''] : [])]);
   return [admin ? el('div', { className: 'bar' }, button('Create new project', edit(null), 'primary')) : null, form,
@@ -694,14 +706,34 @@ async function team() {
   const me = data.me, owner = me.role === 'owner';
   const save = (u, change) => async () => { await api('PUT', `users/${u.id}`, change); await refresh(); };
   const rateCell = u => {
-    const r = { billable: '', cost: '', ...data.rates.find(x => x.user_id === u.id) };
-    return el('span', {}, input(r.billable, v => r.billable = v, { type: 'number', min: 0, step: '0.01', placeholder: 'Billable', style: 'width:100px' }),
-      input(r.cost, v => r.cost = v, { type: 'number', min: 0, step: '0.01', placeholder: 'Cost', style: 'width:100px' }),
-      button('Save', async () => { await api('PUT', `rates/${u.id}`, r); await refresh(); say('Rates saved.', true); }, 'link'));
+    // A new rate applies from a chosen day on; earlier time keeps the rate it had. "All past time" rewrites history.
+    const history = (data.rate_history || []).filter(x => x.user_id === u.id);
+    const r = { billable: '', cost: '', ...data.rates.find(x => x.user_id === u.id), from: iso(new Date()), all: !history.length };
+    const tz = -new Date().getTimezoneOffset();
+    const money = n => n === null || n === undefined ? '-' : `$${Number(n).toFixed(2)}`;
+    return el('span', { className: 'ratecell' },
+      input(r.billable, v => r.billable = v, { type: 'number', min: 0, step: '0.01', placeholder: 'Billable', style: 'width:90px', title: 'Billable rate (USD per hour)' }),
+      input(r.cost, v => r.cost = v, { type: 'number', min: 0, step: '0.01', placeholder: 'Cost', style: 'width:90px', title: 'Cost rate (USD per hour)' }),
+      el('span', { className: 'muted small' }, 'from'),
+      input(r.from, v => r.from = v, { type: 'date', style: 'width:140px', title: 'First day this rate applies' }),
+      check('all past time', r.all, v => { r.all = v; }),
+      button('Save', async () => {
+        if (r.all && history.length > 0 && !confirm(`Use this rate for all of ${u.name}'s time, past included? Past amounts and profit will change.`)) return;
+        await api('PUT', `rates/${u.id}`, { billable: r.billable, cost: r.cost, from: r.all ? 'all' : r.from, tz });
+        await refresh(); say('Rates saved.', true);
+      }, 'link'),
+      history.length > 1 || (history[0] && history[0].from_day !== '2000-01-01') ? el('details', { className: 'menu rmenu ratehist' }, el('summary', {}, `History (${history.length})`),
+        el('div', {}, history.map(h => el('div', { className: 'bar' },
+          el('span', {}, h.from_day === '2000-01-01' ? 'Before that' : `From ${h.from_day}`), el('span', { className: 'muted' }, `${money(h.billable)} / ${money(h.cost)}`),
+          history.length > 1 ? button('Remove', async () => {
+            if (!confirm(`Remove the rate that starts ${h.from_day}? That time goes back to the rate before it.`)) return;
+            await api('DELETE', `rates/${u.id}`, { from: h.from_day });
+            await refresh();
+          }, 'link') : null)))) : null);
   };
   const rows = data.users.map(u => {
     const mayChange = u.role !== 'owner' && u.id !== me.id; // admins manage everyone but the owner and themselves
-    return [el('span', { className: u.active ? '' : 'muted' }, u.name), u.email,
+    return [el('span', { className: u.active ? '' : 'muted' }, u.name, el('span', { className: 'idtag', title: 'Permanent ID (also in exports)' }, `ID ${u.id}`)), u.email,
       el('span', { className: u.active ? 'pill' : 'pill off' }, u.active ? 'Active' : 'Inactive'),
       mayChange ? select([['admin', 'Admin'], ['member', 'Member']], u.role, role => save(u, { role })())
         : el('span', { className: `pill ${u.role}` }, u.role[0].toUpperCase() + u.role.slice(1)),
@@ -777,7 +809,8 @@ function nameList(title, path, items) {
     shown.length ? shown.map(i => {
       const off = !live(path, [i]).length;
       const change = body => async () => { await api('PUT', `${path}/${i.id}`, body); await refresh(); };
-      return el('div', { className: 'erow' }, el('div', { className: 'ewhat' + (off ? ' muted' : '') }, i.name, off ? ' (archived)' : ''),
+      return el('div', { className: 'erow' }, el('div', { className: 'ewhat' + (off ? ' muted' : '') }, i.name, off ? ' (archived)' : '',
+          el('span', { className: 'idtag', title: 'Permanent ID (also in exports)' }, `ID ${i.id}`)),
         el('div', { className: 'lact' },
           button('Rename', async () => { const next = prompt('New name', i.name); if (next) await change({ name: next })(); }, 'link'),
           button(off ? 'Restore' : 'Archive', change({ archived: !off }), 'link')));
@@ -954,6 +987,17 @@ async function clockifyScreen() {
       l ? Object.entries(l.skipped).map(([why, n]) => el('div', {}, `Skipped ${n}: ${why}`)) : null,
       el('div', {}, 'For now Clockify is the master. Every hour, entries from the last 60 days are made to match it one for one: new ones are brought in, edited ones are updated here, and ones deleted in Clockify are removed here, including in approved weeks. Each entry is tracked by its unique Clockify id, so nothing is copied twice.'),
       el('div', {}, 'A change made here to an entry that came from Clockify is overwritten at the next sync, so make edits in Clockify. Entries made only here are left alone, and go to Clockify only if you send them (at most 40 per run).'))),
+    l?.compare?.length ? (() => { // each person's hours per week, here and in Clockify, from the last sync
+      const bad = l.compare.filter(w => w.off.length);
+      const sign = s => (s > 0 ? '+' : '−') + duration(Math.abs(s));
+      return card(
+        el('div', { className: 'bar head' }, 'Match check', el('span', { className: 'spacer' }),
+          el('span', { className: bad.length ? 'pill over' : 'pill' }, bad.length ? `${bad.length} of ${l.compare.length} weeks differ` : `All ${l.compare.length} weeks match`)),
+        table(['Week of', 'Here', 'Clockify', 'Difference', 'Who differs'], l.compare.map(w => [w.week, duration(w.here), duration(w.theirs),
+          w.off.length ? el('b', { style: 'color:#c62828' }, sign(w.here - w.theirs)) : el('span', { className: 'muted' }, 'matches'),
+          w.off.map(p => `${p.name} ${sign(p.diff)}`).join(' · ')])),
+        el('div', { className: 'note' }, 'Hours per person per week, here and in Clockify, at the last sync (whole weeks only). More time here usually means an entry Clockify does not have (see the list below); less means one was skipped (see “Skipped” above).'));
+    })() : null,
     c.extra.length ? card(
       el('div', { className: 'bar head' }, `${c.extra.length} entries here are not in Clockify`, el('span', { className: 'spacer' }),
         button(`Remove these ${c.extra.length}`, async () => {
@@ -1229,10 +1273,178 @@ async function timesheet() {
     !editable && mine ? el('div', { className: 'note' }, `This week is ${status}, so it cannot be changed.`) : null];
 }
 
+// ---------- Retainers: each monthly retainer against its allocation, with pace and a month-end forecast ----------
+const monthName = m => new Date(m + '-15T12:00').toLocaleDateString('en-US', { month: 'long', year: 'numeric' });
+const lastOfMonth = m => iso(new Date(+m.slice(0, 4), +m.slice(5, 7), 0));
+const shiftMonth = (m, n) => iso(new Date(+m.slice(0, 4), +m.slice(5, 7) - 1 + n, 1)).slice(0, 7);
+function workdays(from, to) { // Monday to Friday, both ends counted
+  let n = 0;
+  for (let d = from; d <= to; d = addDays(d, 1)) { const w = new Date(d + 'T12:00').getDay(); if (w > 0 && w < 6) n++; }
+  return n;
+}
+function groupBy(list, key) {
+  const m = new Map();
+  for (const x of list) { const k = key(x); m.set(k, [...(m.get(k) || []), x]); }
+  return [...m];
+}
+const hrs = s => (s / 3600).toFixed(2);
+const archivedProject = p => !p.active || data.archived.some(a => a.kind === 'project' && a.id === p.id);
+const bar = pct => el('div', { className: 'progress', title: `${pct.toFixed(0)}% used` },
+  el('div', { style: `width:${Math.min(100, pct)}%;${pct > 100 ? 'background:#c62828' : ''}` }));
+let ret = { month: '', open: '' };
+async function retainers() {
+  const today = iso(new Date()), thisMonth = today.slice(0, 7);
+  ret.month ||= thisMonth;
+  const first = ret.month + '-01', last = lastOfMonth(ret.month);
+  const entries = (await api('GET', `entries?from=${first}&to=${last}`)).filter(e => e.end !== null);
+  for (const e of entries) e.tag = e.tags.join(', ');
+  const can = p => isAdmin() || data.managed.includes(p.id);
+  const used = id => entries.some(e => e.project_id === id);
+  const monthly = data.projects.filter(p => p.estimate_hours && p.estimate_monthly && can(p) && (!archivedProject(p) || used(p.id)));
+  const fixed = data.projects.filter(p => p.estimate_hours && !p.estimate_monthly && can(p) && !archivedProject(p));
+  const total = workdays(first, last);
+  const ended = ret.month < thisMonth;
+  const gone = ended ? total : ret.month > thisMonth ? 0 : workdays(first, today);
+  const rows = monthly.map(p => {
+    const list = entries.filter(e => e.project_id === p.id);
+    const u = sum(list) / 3600, alloc = p.estimate_hours;
+    const forecast = ended ? u : gone ? u / gone * total : 0;
+    const [label, cls] = ended
+      ? (u > alloc ? [`Over by ${(u - alloc).toFixed(1)}h`, 'pill over'] : u < alloc * 0.9 ? [`${(alloc - u).toFixed(1)}h unused`, 'pill off'] : ['On target', 'pill'])
+      : u > alloc ? ['Over', 'pill over'] : !gone ? ['Not started', 'pill off']
+        : forecast > alloc * 1.1 ? ['Running hot', 'pill hot'] : forecast < alloc * 0.8 ? ['Behind', 'pill off'] : ['On pace', 'pill'];
+    return { p, list, u, alloc, forecast, label, cls };
+  }).sort((a, b) => b.forecast / b.alloc - a.forecast / a.alloc);
+  const allocTotal = rows.reduce((n, r) => n + r.alloc, 0), usedTotal = rows.reduce((n, r) => n + r.u, 0);
+
+  const go = n => () => { ret.month = shiftMonth(ret.month, n); ret.open = ''; return render(); };
+  const top = el('div', { className: 'bar reporttop' },
+    el('div', { className: 'stats inline' },
+      el('div', { className: 'card stat' }, el('div', {}, 'Allocated'), el('div', { className: 'big' }, `${allocTotal.toFixed(1)}h`)),
+      el('div', { className: 'card stat' }, el('div', {}, 'Used'), el('div', { className: 'big' }, `${usedTotal.toFixed(1)}h`)),
+      el('div', { className: 'card stat' }, el('div', {}, ended ? 'Month' : 'Workdays gone'),
+        el('div', { className: 'big' }, ended ? 'Closed' : `${gone} of ${total}`))),
+    el('span', { className: 'spacer' }),
+    button('‹', go(-1), 'stepper'), el('span', { className: 'monthlabel' }, monthName(ret.month)), button('›', go(1), 'stepper'));
+
+  const breakdown = (list, key, title) => {
+    const groups = groupBy(list, e => e[key] || '(none)').map(([n, l]) => [n, sum(l)]).sort((a, b) => b[1] - a[1]);
+    return el('div', { className: 'retsub' }, el('div', { className: 'muted small' }, title),
+      groups.length ? groups.map(([n, s]) => el('div', { className: 'retline' }, el('span', {}, n), el('span', { className: 'time' }, `${hrs(s)}h`)))
+        : el('div', { className: 'muted small' }, 'Nothing yet'));
+  };
+  const line = r => {
+    const pct = r.u / r.alloc * 100;
+    const open = ret.open === r.p.id;
+    return [el('div', { className: 'erow retrow' },
+      el('div', { className: 'ewhat' },
+        el('button', { type: 'button', className: 'link caret', textContent: open ? '▾' : '▸', title: 'Show who and where',
+          onclick: guard(() => { ret.open = open ? '' : r.p.id; return render(); }) }),
+        el('span', { style: `color:${r.p.color}` }, '● '), el('span', {}, r.p.name), el('span', { className: 'muted' }, `  ${r.p.client}`)),
+      el('div', { className: 'retcol' }, el('span', { className: r.cls }, r.label)),
+      el('div', { className: 'retbar' }, bar(pct), el('span', { className: 'small' }, `${r.u.toFixed(1)} of ${r.alloc}h (${pct.toFixed(0)}%)`)),
+      el('div', { className: 'retcol' }, ended ? '' : `${r.forecast.toFixed(1)}h`),
+      el('div', { className: 'retcol' }, `${(r.alloc - r.u).toFixed(1)}h`),
+      el('div', { className: 'retact' },
+        button('Entries', () => {
+          Object.assign(filters, { user: '', group: '', client: '', tag: '', billable: '', q: '', project: String(r.p.id), from: first, to: last });
+          reportTab = 'detailed'; pending = null; view = 'reports'; return render();
+        }, 'link'),
+        button('Report', () => { crep.client = String(r.p.client_id); crep.month = ret.month; view = 'clientreport'; return render(); }, 'link'))),
+    open ? el('div', { className: 'retdetail' }, breakdown(r.list, 'user', 'By person'), breakdown(r.list, 'area', 'By Delivery Area'),
+      breakdown(r.list, 'requester', 'By Requester'), breakdown(r.list, 'tag', 'By tag')) : null];
+  };
+  const list = el('div', { className: 'card elist' },
+    el('div', { className: 'erow ehead' }, el('div', { className: 'ewhat' }, 'Monthly retainers'),
+      el('div', { className: 'retcol' }, 'Status'), el('div', { className: 'retbar' }, 'Used'),
+      el('div', { className: 'retcol' }, ended ? '' : 'Month-end'), el('div', { className: 'retcol' }, 'Remaining'), el('div', { className: 'retact' })),
+    rows.length ? rows.flatMap(line) : el('div', { className: 'note' }, 'No monthly retainers. On the Projects screen, give a project an estimate and tick that it resets every month.'));
+  const sows = fixed.length ? el('div', { className: 'card elist' },
+    el('div', { className: 'erow ehead' }, el('div', { className: 'ewhat' }, 'Fixed budgets (SoWs), all time'), el('div', { className: 'retbar' }, 'Used'),
+      el('div', { className: 'retcol' }, 'Remaining')),
+    fixed.map(p => {
+      const u = (data.project_seconds?.[p.id] || 0) / 3600, pct = u / p.estimate_hours * 100;
+      return el('div', { className: 'erow' },
+        el('div', { className: 'ewhat' }, el('span', { style: `color:${p.color}` }, '● '), el('span', {}, p.name), el('span', { className: 'muted' }, `  ${p.client}`)),
+        el('div', { className: 'retbar' }, bar(pct), el('span', { className: 'small' }, `${u.toFixed(1)} of ${p.estimate_hours}h (${pct.toFixed(0)}%)`)),
+        el('div', { className: 'retcol' }, `${(p.estimate_hours - u).toFixed(1)}h`));
+    })) : null;
+  return [top, list, sows,
+    el('div', { className: 'note' }, 'Pace counts workdays (Monday to Friday). Month-end is where a retainer lands if time keeps coming in at this month’s rate. Click ▸ to see who and where.')];
+}
+
+// ---------- Client report: one client's month, ready to print or save as PDF and send ----------
+let crep = { client: '', month: '', details: true, names: true, money: false };
+async function clientReport() {
+  crep.month ||= iso(new Date()).slice(0, 7);
+  const clients = data.clients.filter(c => data.projects.some(p => p.client_id === c.id));
+  if (!clients.some(c => String(c.id) === crep.client)) crep.client = String(clients[0]?.id ?? '');
+  const client = clients.find(c => String(c.id) === crep.client);
+  const first = crep.month + '-01', last = lastOfMonth(crep.month);
+  const entries = client ? (await api('GET', `entries?client=${client.id}&from=${first}&to=${last}`)).filter(e => e.end !== null) : [];
+  const money = crep.money && data.me.can_rates;
+  const go = n => () => { crep.month = shiftMonth(crep.month, n); return render(); };
+  const controls = el('div', { className: 'bar reporttop noprint' },
+    select(clients.map(c => [c.id, c.name]), crep.client, v => { crep.client = v; return render(); }),
+    button('‹', go(-1), 'stepper'), el('span', { className: 'monthlabel' }, monthName(crep.month)), button('›', go(1), 'stepper'),
+    check('Entry list', crep.details, v => { crep.details = v; return render(); }),
+    check('Names', crep.names, v => { crep.names = v; return render(); }),
+    data.me.can_rates ? check('Amounts', crep.money, v => { crep.money = v; return render(); }) : null,
+    el('span', { className: 'spacer' }),
+    button('Print / save as PDF', () => window.print(), 'primary'));
+  if (!client) return [controls, card(el('div', { className: 'note' }, 'No clients with projects yet.'))];
+
+  for (const e of entries) e.tagnames = e.tags.join(', ');
+  const byProject = groupBy(entries, e => e.project_id).map(([id, list]) => ({ p: data.projects.find(x => x.id === id), list }))
+    .sort((a, b) => sum(b.list) - sum(a.list));
+  // monthly retainers with no time this month still show, so the client sees the whole allocation
+  for (const p of data.projects) if (p.client_id === client.id && p.estimate_monthly && p.estimate_hours && !archivedProject(p) && !byProject.some(x => x.p?.id === p.id)) byProject.push({ p, list: [] });
+  const amount = list => list.reduce((n, e) => n + (e.amount || 0), 0);
+  const usd = n => `$${n.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+  const short = d => new Date(d + 'T12:00').toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
+  const group = (key, title, head) => {
+    const rows = groupBy(entries, e => e[key] || 'Not set').map(([n, l]) => [n, sum(l)]).sort((a, b) => b[1] - a[1]);
+    return rows.length ? el('section', {}, el('h3', {}, title), el('table', {}, el('tr', {}, el('th', {}, head), el('th', { className: 'num' }, 'Hours')),
+      rows.map(([n, s]) => el('tr', {}, el('td', {}, n), el('td', { className: 'num' }, hrs(s)))))) : null;
+  };
+  const total = sum(entries), billable = sum(entries.filter(e => e.billable));
+  const doc = el('div', { className: 'clientreport' },
+    el('div', { className: 'crhead' }, el('span', { className: 'crbrand' }, 'AmplifyOps'), el('span', {}, 'Monthly time report')),
+    el('div', { className: 'crbody' },
+      el('h1', {}, client.name),
+      el('div', { className: 'crsub' }, `${monthName(crep.month)}  (${short(first)} to ${short(last)})`),
+      el('div', { className: 'crstats' },
+        el('div', {}, el('small', {}, 'Total hours'), el('b', {}, hrs(total))),
+        el('div', {}, el('small', {}, 'Billable hours'), el('b', {}, hrs(billable))),
+        el('div', {}, el('small', {}, 'Projects'), el('b', {}, String(byProject.filter(x => x.list.length).length))),
+        money ? el('div', {}, el('small', {}, 'Amount'), el('b', {}, usd(amount(entries)))) : null),
+      el('section', {}, el('h3', {}, 'By project'), el('table', {},
+        el('tr', {}, el('th', {}, 'Project'), el('th', { className: 'num' }, 'Hours'), el('th', { className: 'num' }, 'Monthly allocation'),
+          el('th', { className: 'num' }, 'Used'), el('th', { className: 'num' }, 'Remaining'), money ? el('th', { className: 'num' }, 'Amount') : null),
+        byProject.map(({ p, list }) => {
+          const h = sum(list) / 3600, a = p?.estimate_monthly ? p.estimate_hours : null;
+          return el('tr', {}, el('td', {}, p?.name || 'No project'), el('td', { className: 'num' }, h.toFixed(2)),
+            el('td', { className: 'num' }, a ? a.toFixed(2) : '-'), el('td', { className: 'num' }, a ? `${Math.round(h / a * 100)}%` : '-'),
+            el('td', { className: 'num' }, a ? (a - h).toFixed(2) : '-'), money ? el('td', { className: 'num' }, usd(amount(list))) : null);
+        }),
+        el('tr', { className: 'crtotal' }, el('td', {}, 'Total'), el('td', { className: 'num' }, hrs(total)), el('td', {}), el('td', {}), el('td', {}),
+          money ? el('td', { className: 'num' }, usd(amount(entries))) : null))),
+      el('div', { className: 'crgrid' }, group('area', 'By Delivery Area', 'Delivery Area'), group('requester', 'By Requester', 'Requester'),
+        group('tagnames', 'By type of work', 'Tags')),
+      crep.details && entries.length ? el('section', {}, el('h3', {}, 'Entries'), el('table', { className: 'crentries' },
+        el('tr', {}, el('th', {}, 'Date'), crep.names ? el('th', {}, 'Team member') : null, el('th', {}, 'Description'), el('th', {}, 'Project'), el('th', { className: 'num' }, 'Hours')),
+        [...entries].sort((a, b) => a.start - b.start).map(e => el('tr', {}, el('td', {}, short(e.day)),
+          crep.names ? el('td', {}, e.user) : null, el('td', {}, e.description || '(no description)'), el('td', {}, e.project || ''), el('td', { className: 'num' }, hrs(e.seconds)))))) : null,
+      !entries.length ? el('p', { className: 'muted' }, 'No time was logged for this client this month.') : null,
+      el('div', { className: 'crfoot' }, `Prepared by AmplifyOps on ${new Date().toLocaleDateString('en-US', { month: 'long', day: 'numeric', year: 'numeric' })}`)));
+  return [controls, doc];
+}
+
 const span12 = e => e.end ?`${clock12(new Date(e.start * 1000))} - ${clock12(new Date(e.end * 1000))}` : 'running';
 
 // third item: who sees the menu link (the server enforces access on its own)
 const screens = { tracker: ['Time tracker', tracker], calendar: ['Calendar', calendar], timesheet: ['Timesheet', timesheet], dashboard: ['Dashboard', dashboard], reports: ['Reports', reports],
+  retainers: ['Retainers', retainers, () => isAdmin() || data.managed.length], clientreport: ['Client report', clientReport, () => isAdmin() || data.managed.length],
   approvals: ['Approvals', approvals, () => isAdmin() || data.team.length], projects: ['Projects', projects],
   team: ['Team', team, isAdmin], clients: ['Clients', clientsScreen, isAdmin], tags: ['Tags', tagsScreen, isAdmin], importer: ['Import', importer, isAdmin],
   clockify: ['Clockify', clockifyScreen, () => isAdmin() && data.clockify !== undefined],
@@ -1240,7 +1452,7 @@ const screens = { tracker: ['Time tracker', tracker], calendar: ['Calendar', cal
   hubspot: ['HubSpot', hubspotScreen, () => isAdmin() && data.hubspot !== undefined],
   audit: ['Audit log', audit, isAdmin] };
 
-const SECTION = { dashboard: 'Analyze', reports: 'Analyze', approvals: 'Manage', projects: 'Manage', team: 'Manage', clients: 'Manage', tags: 'Manage',
+const SECTION = { dashboard: 'Analyze', reports: 'Analyze', retainers: 'Analyze', clientreport: 'Analyze', approvals: 'Manage', projects: 'Manage', team: 'Manage', clients: 'Manage', tags: 'Manage',
   importer: 'Settings', clockify: 'Settings', notify: 'Settings', hubspot: 'Settings', audit: 'Settings' };
 // Simple line icons (16x16), drawn for this app.
 const svg = body => `<svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round">${body}</svg>`;
@@ -1250,6 +1462,8 @@ const ICONS = {
   calendar: svg('<rect x="2" y="3" width="12" height="11" rx="1"/><path d="M2 6.5h12M5 1.8v2.4M11 1.8v2.4M5 9h1M7.5 9h1M10 9h1M5 11.5h1M7.5 11.5h1"/>'),
   dashboard: svg('<rect x="2" y="2" width="5" height="6"/><rect x="9" y="2" width="5" height="3.5"/><rect x="2" y="10" width="5" height="4"/><rect x="9" y="7.5" width="5" height="6.5"/>'),
   reports: svg('<path d="M2 14h12"/><rect x="3" y="8" width="2" height="5"/><rect x="7" y="4" width="2" height="9"/><rect x="11" y="10" width="2" height="3"/>'),
+  retainers: svg('<circle cx="8" cy="8" r="6.2"/><path d="M8 1.8V8h6.2"/>'),
+  clientreport: svg('<path d="M3.5 1.8h6l3 3v9.4h-9z"/><path d="M9.5 1.8v3h3"/><path d="M5.5 12V10M8 12V8M10.5 12V9.5"/>'),
   approvals: svg('<rect x="2.5" y="2" width="9" height="12" rx="1"/><path d="M5 5.5h4M5 8h3"/><circle cx="11.5" cy="11.5" r="2.5"/><path d="M10.4 11.5l.8.8 1.4-1.5"/>'),
   projects: svg('<path d="M3.5 1.8h6l3 3v9.4h-9z"/><path d="M9.5 1.8v3h3M5.5 8h5M5.5 10.5h5"/>'),
   team: svg('<circle cx="6" cy="5.5" r="2.3"/><path d="M1.8 13.5c.4-2.4 2.1-3.7 4.2-3.7s3.8 1.3 4.2 3.7"/><circle cx="11.3" cy="6" r="1.8"/><path d="M11.5 9.6c1.5.1 2.5 1.2 2.8 3"/>'),
