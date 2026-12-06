@@ -131,3 +131,26 @@ header{position:relative}
 button.apply{background:#9ad9f5;color:#fff;border:0;padding:8px 16px;text-transform:uppercase;font-size:13px}
 button.apply.hot{background:#03a9f4;box-shadow:0 0 0 3px rgba(3,169,244,.25)}
 .note.warn{background:#fff8e1;border:1px solid #ffe082;border-radius:4px;margin-bottom:10px;color:#6d5200}
+/* Detailed report: Clockify-style entry list */
+.elist{padding:0;font-size:13px}
+.erow{display:flex;align-items:center;gap:12px;padding:10px 14px;border-top:1px solid #e4eaee;min-height:44px}
+.erow:hover{background:#f7fafb}
+.ehead{border-top:0;background:#eef2f4;font-size:11px;text-transform:uppercase;letter-spacing:.4px;color:#5d6d78;min-height:0;padding:8px 14px}
+.ehead:hover{background:#eef2f4}
+.ewhat{flex:1;min-width:0;display:flex;flex-wrap:wrap;align-items:baseline;column-gap:14px;row-gap:2px}
+.edesc{color:#333}
+.eproj{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:100%}
+.efields{flex-basis:100%;font-size:11px;color:#8a99a3}
+.etags{width:150px;display:flex;flex-wrap:wrap;justify-content:flex-end;gap:4px}
+.etag{background:#e1f5fe;color:#0277bd;border-radius:2px;padding:1px 6px;font-size:11px}
+.eamt{width:70px;text-align:right;color:#5d6d78}
+.ebill{width:24px;text-align:center;font-size:18px;color:#c6d2d9;border-left:1px dotted #e4eaee}
+.ebill.on{color:#03a9f4}
+.euser{width:130px;border-left:1px dotted #e4eaee;padding-left:10px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ewhen{width:130px;border-left:1px dotted #e4eaee;padding-left:10px;font-size:12px;white-space:nowrap}
+.ewhen .muted{font-size:11px}
+.edur{width:90px;text-align:right;font-size:16px;font-weight:600;font-variant-numeric:tabular-nums;border-left:1px dotted #e4eaee}
+.ehead .edur,.ehead .ewhen{font-size:11px;font-weight:400}
+@media (max-width:799px){.etags,.eamt,.ebill{display:none}.euser,.ewhen{width:auto}.erow{flex-wrap:wrap}}
+.totals{text-transform:none;letter-spacing:0;font-weight:400;color:#5d6d78}
+.totals b{font-size:18px;color:#333;font-weight:500;margin-right:14px}

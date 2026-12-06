@@ -389,7 +389,7 @@ async function reports() {
       savedId = ''; saveForm.name = '';
       return refresh();
     }, 'link') : null);
-  const totals = el('div', { className: 'bar head' },
+  const totals = el('div', { className: 'bar head totals' },
     el('span', {}, 'Total: ', el('b', {}, duration(sum(entries))), '   Billable: ', el('b', {}, duration(sum(entries.filter(e => e.billable))))),
     money ? (() => { // what was earned, what it cost in people's time, and what is left
       const earned = entries.reduce((t, e) => t + e.amount, 0), spent = entries.reduce((t, e) => t + e.cost, 0);
@@ -478,9 +478,6 @@ async function reports() {
       narrowed && proj.estimate_monthly ? el('div', { className: 'bar muted' }, 'Other filters are on, so this counts only the matching entries.') : null);
   }
   const span = e => e.end ? `${clock12(new Date(e.start * 1000))} - ${clock12(new Date(e.end * 1000))}` : 'running';
-  const detail = entries.map(e => [e.day, el('span', { className: 'clocks' }, span(e)), e.user, e.description,
-    el('span', {}, dot(e.color), e.project || '', e.task ? ` / ${e.task}` : ''), e.client || '', e.tag, e.billable ? 'Yes' : 'No',
-    el('span', { className: 'time' }, duration(e.seconds)), hours(e.seconds), e.requester, e.area]);
   const tabButtons = el('div', { className: 'tabs' }, [['summary', 'Summary'], ['detailed', 'Detailed'], ['weekly', 'Weekly']].map(([key, label]) =>
     button(label, () => {
       reportTab = key;
@@ -509,8 +506,25 @@ async function reports() {
       table([keys[filters.group1], ...week.map(d => new Date(d + 'T12:00').toDateString().slice(0, 10)), 'Total'],
         [...lines, [el('b', {}, 'Total'), ...cells(inWeek)]]))];
   }
-  const detailed = card(el('div', { className: 'bar head' }, `Detailed · ${entries.length} entries`),
-    table(['Date', 'Time', 'User', 'Description', 'Project', 'Client', 'Tags', 'Billable', 'Duration', 'Decimal', 'Requester', 'Delivery Area'], detail));
+  // Detailed: one line per entry, laid out like Clockify's (what and where on the left, who/when/how long on the right).
+  const usDate = d => `${d.slice(5, 7)}/${d.slice(8, 10)}/${d.slice(0, 4)}`;
+  const entryRow = e => el('div', { className: 'erow' },
+    el('div', { className: 'ewhat' },
+      el('span', { className: 'edesc' }, e.description || '(no description)'),
+      e.project ? el('span', { className: 'eproj', style: `color:${e.color || '#999'}` }, '● ', e.project + (e.task ? `: ${e.task}` : ''),
+        e.client ? el('span', { className: 'muted' }, ` - ${e.client}`) : null) : el('span', { className: 'muted' }, 'No project'),
+      e.requester || e.area ? el('div', { className: 'efields' }, [e.requester, e.area].filter(Boolean).join(' · ')) : null),
+    el('div', { className: 'etags' }, e.tags.map(t => el('span', { className: 'etag' }, t))),
+    money ? el('div', { className: 'eamt' }, (e.amount || 0).toFixed(2)) : null,
+    el('div', { className: 'ebill' + (e.billable ? ' on' : ''), title: e.billable ? 'Billable' : 'Non-billable' }, '$'),
+    el('div', { className: 'euser' }, e.user),
+    el('div', { className: 'ewhen' }, el('div', {}, span(e)), el('div', { className: 'muted' }, usDate(e.day))),
+    el('div', { className: 'edur' }, duration(e.seconds)));
+  const detailed = el('div', { className: 'card elist' },
+    el('div', { className: 'erow ehead' }, el('div', { className: 'ewhat' }, `Time entry · ${entries.length}`), el('div', { className: 'etags' }),
+      money ? el('div', { className: 'eamt' }, 'Amount') : null, el('div', { className: 'ebill' }), el('div', { className: 'euser' }, 'User'),
+      el('div', { className: 'ewhen' }, 'Time'), el('div', { className: 'edur' }, 'Duration')),
+    entries.length ? entries.map(entryRow) : el('div', { className: 'note' }, 'No time matches these filters.'));
   if (reportTab === 'detailed') return [...tabs, card(bar), card(totals), detailed];
   return [...tabs, card(bar), card(totals, chart),
     card(grouping, table(['Title', 'Duration', 'Decimal', 'Billable', 'Share', ...(money ? ['Amount', 'Cost', 'Profit', 'Margin'] : [])], groups),
