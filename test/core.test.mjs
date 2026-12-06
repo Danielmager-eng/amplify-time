@@ -412,6 +412,11 @@ test("Clockify sync brings entries in once, matches imported ones, and sends new
     const left = (await call(RUTH, "GET", "entries"))[1];
     assert.deepEqual([left.length, left.some((e) => e.description === "edited in clockify")], [3, false]);
     assert.equal((await call(AVI, "POST", "clockify", { days: 7 }))[1].removed, 0);
+    // while Clockify is the master, its entries cannot be changed here (the next sync would undo it); others can
+    const fromClockify = (await call(RUTH, "GET", "entries"))[1].find((e) => e.clockify_id && e.description === "already imported by CSV");
+    assert.equal((await call(RUTH, "GET", "bootstrap"))[1].clockify_master, true);
+    assert.equal(await status(RUTH, "PUT", `entries/${fromClockify.id}`, { ...fromClockify, description: "changed here" }), 409);
+    assert.equal(await status(RUTH, "DELETE", `entries/${fromClockify.id}`), 409);
     assert.equal(await status(AVI, "PUT", "clockify", { push: true }), 200);
     assert.equal((await call(AVI, "GET", "clockify"))[1].push, true);
   } finally {

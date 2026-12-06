@@ -202,11 +202,22 @@ async function entryText(db: Db, e: any) {
     + `${e.billable ? "" : " · non-billable"} · "${e.description.slice(0, 80)}"`;
 }
 
+// While Clockify is connected it is the master: an entry that came from it is changed there, never here,
+// or the next sync would quietly undo the change.
+async function clockifyLocked(db: Db, entry: any) {
+  if (!entry?.clockify_id) return;
+  await clock.load(db);
+  if (clock.clockify.key()) {
+    throw new Fail(409, "This entry comes from Clockify, which is the master for now. Change it in Clockify; it updates here within the hour.");
+  }
+}
+
 async function saveEntry(db: Db, user: any, body: any, entryId: number | null = null) {
   let old: any = null;
   if (entryId) {
     old = await db.one("select * from entries where id=?", entryId);
     if (!old || (old.user_id !== user.id && !isAdmin(user))) throw new Fail(404, "Entry not found.");
+    await clockifyLocked(db, old);
     await checkOpen(db, user, old.user_id, old.day);
   }
   const owner = old ? old.user_id : user.id;
@@ -719,7 +730,8 @@ async function bootstrap(db: Db, user: any) {
     groups: [],
     clockify: true, // these two screens exist in this build; each one says whether it is connected
     hubspot: true,
-    notify: true, // whether the HubSpot key is set; the screen itself is for admins
+    notify: true, // these screens exist in this build; each says whether it is connected
+    clockify_master: (await clock.load(db), clock.clockify.key() !== ""), // entries from Clockify are read-only here
   };
   let tracked = managed; // projects whose total hours this person may see
   if (isAdmin(user)) {
@@ -766,6 +778,7 @@ async function api(db: Db, user: any, method: string, parts: string[], q: any, b
   if (route === "DELETE entries") {
     const e = await db.one("select * from entries where id=?", ident);
     if (!e || (e.user_id !== user.id && !isAdmin(user))) throw new Fail(404, "Entry not found.");
+    await clockifyLocked(db, e);
     await checkOpen(db, user, e.user_id, e.day);
     await db.run("delete from entries where id=?", ident);
     if (e.end) await log(db, user, `Deleted entry: ${await entryText(db, e)}`, e.user_id);

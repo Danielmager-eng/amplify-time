@@ -166,6 +166,9 @@ async function tracker() {
     }
     out.push(card(el('div', { className: 'bar' }, fields(form), clock,
       button('Stop', async () => {
+        // Like Clockify, a timer can start with nothing filled in, but needs these before it stops.
+        const missing = [!form.description?.trim() && 'a description', !form.project_id && 'a project', !form.tag_ids?.length && 'a tag'].filter(Boolean);
+        if (missing.length) throw new Error(`To stop the timer, add ${missing.join(', ').replace(/, ([^,]*)$/, ' and $1')} above. It is still running.`);
         await api('PUT', `entries/${running.id}`, payload({ ...form, end: Math.max(running.start + 1, Math.floor(Date.now() / 1000)) }));
         draft = blank();
         await refresh();
@@ -216,20 +219,26 @@ function entryRow(e) {
       button('Cancel', () => { editing = null; return render(); })));
   }
   const start = new Date(e.start * 1000), end = new Date(e.end * 1000);
-  const startEdit = () => { editing = { ...e, date: iso(start), from: hhmm(start), to: hhmm(end) }; return render(); };
+  const locked = data.clockify_master && e.clockify_id; // Clockify is the master: change it there
+  const startEdit = () => {
+    if (locked) return say('This entry comes from Clockify. Change it in Clockify; it updates here within the hour.');
+    editing = { ...e, date: iso(start), from: hhmm(start), to: hhmm(end) };
+    return render();
+  };
   const menu = el('details', { className: 'menu' }, el('summary', { title: 'More actions' }, '⋮'), el('div', {},
-    button('Edit', startEdit, 'link'),
+    locked ? null : button('Edit', startEdit, 'link'),
     button('Duplicate', async () => { await api('POST', 'entries', payload(e)); await refresh(); }, 'link'),
-    button('Delete', async () => {
+    locked ? null : button('Delete', async () => {
       if (confirm('Delete this entry?')) { await api('DELETE', `entries/${e.id}`); await refresh(); }
     }, 'link')));
   return el('div', { className: 'row' },
-    el('span', { className: 'grow entry', title: 'Click to edit', onclick: guard(startEdit) },
+    el('span', { className: 'grow entry', title: locked ? 'From Clockify: change it there' : 'Click to edit', onclick: guard(startEdit) },
       e.description || el('span', { className: 'muted' }, '(no description)'), ' ',
       el('span', { style: `color:${e.color || '#777'}` }, dot(e.color), e.project || 'No project'),
       e.client ? el('span', { className: 'muted' }, ` - ${e.client}`) : null, e.task ? ` / ${e.task}` : '',
       e.requester || e.area ? el('div', { className: 'muted small' }, [e.requester, e.area].filter(Boolean).join(' · ')) : null),
     el('span', { className: 'meta' },
+      locked ? el('span', { className: 'pill off', title: 'Synced from Clockify, which is the master for now' }, 'Clockify') : null,
       e.tags.map(t => el('span', { className: 'chip' }, t)),
       el('span', { className: e.billable ? 'money on' : 'money', title: e.billable ? 'Billable' : 'Not billable' }, '$'),
       el('span', { className: 'clocks' }, `${clock12(start)} - ${clock12(end)}`, iso(start) !== iso(end) ? el('sup', {}, '+1') : null),

@@ -105,3 +105,12 @@ header{position:relative}
 @media print{body.busy header::after{display:none}}
 .pill.hot{background:#fff3e0;color:#e65100}
 .pill.over{background:#ffebee;color:#c62828}
+/* Phones: the menu becomes one row you can swipe sideways */
+@media(max-width:799px){
+  header{gap:8px;padding:8px 12px}
+  nav{order:3;flex:0 0 100%;flex-wrap:nowrap;overflow-x:auto;gap:6px;padding-bottom:2px;-webkit-overflow-scrolling:touch;scrollbar-width:none}
+  nav::-webkit-scrollbar{display:none}
+  nav button{white-space:nowrap;padding:6px 12px;font-size:13px;border-radius:16px}
+  #who{margin-left:auto;font-size:13px}
+  main{padding:10px}
+}
