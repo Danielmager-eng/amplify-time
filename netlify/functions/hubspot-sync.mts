@@ -12,7 +12,7 @@ export default async () => {
     await client.query("begin");
     const db = new Db(client);
     await load(db);
-    if (!hubspot.token()) return void (await client.query("rollback")); // not connected: nothing to do
+    if (!hubspot.token()) { console.log("HubSpot sync skipped: no key saved on the HubSpot screen"); return void (await client.query("rollback")); }
     console.log("HubSpot sync", await sync(db));
     await client.query("commit");
   } catch (e) {

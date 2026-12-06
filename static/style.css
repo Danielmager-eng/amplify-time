@@ -114,3 +114,20 @@ header{position:relative}
   #who{margin-left:auto;font-size:13px}
   main{padding:10px}
 }
+/* Reports: Clockify-style top row and filter bar */
+.spacer{flex:1}
+.reporttop{padding:0 0 10px}
+.tabs{display:inline-flex;border:1px solid #c6d2d9;border-radius:3px;overflow:hidden;background:#fff}
+.tabs button{border:0;border-right:1px solid #c6d2d9;border-radius:0;margin:0}
+.tabs button:last-child{border-right:0}
+.range{padding:0;gap:4px}
+.rmenu summary{font-size:14px;color:#03a9f4;border:1px solid #03a9f4;border-radius:3px;padding:6px 12px;background:#fff}
+.rmenu>div{padding:10px;gap:8px;min-width:240px}
+.filters{gap:0;padding:6px 10px}
+.filters .chip{border:0;border-left:1px solid #e4eaee;border-radius:0;background:transparent;padding:6px 12px;max-width:170px;color:#333}
+.filters .chip.set{color:#03a9f4;font-weight:600}
+.filters input.chip{width:150px}
+.filters>.muted{padding-right:12px;font-size:12px;letter-spacing:.5px}
+button.apply{background:#9ad9f5;color:#fff;border:0;padding:8px 16px;text-transform:uppercase;font-size:13px}
+button.apply.hot{background:#03a9f4;box-shadow:0 0 0 3px rgba(3,169,244,.25)}
+.note.warn{background:#fff8e1;border:1px solid #ffe082;border-radius:4px;margin-bottom:10px;color:#6d5200}

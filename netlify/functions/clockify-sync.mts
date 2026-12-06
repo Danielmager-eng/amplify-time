@@ -12,7 +12,7 @@ export default async () => {
     await client.query("begin");
     const db = new Db(client);
     await load(db);
-    if (!clockify.key()) return void (await client.query("rollback")); // not connected: nothing to do
+    if (!clockify.key()) { console.log("Clockify sync skipped: no key saved on the Clockify screen"); return void (await client.query("rollback")); }
     console.log("Clockify sync", await sync(db, 60, (await status(db)).push));
     await client.query("commit");
   } catch (e) {

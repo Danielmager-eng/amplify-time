@@ -6,6 +6,9 @@ const filters = { from: iso(new Date(new Date().getFullYear(), new Date().getMon
   to: iso(new Date(new Date().getFullYear(), new Date().getMonth() + 1, 0)),
   user: '', group: '', client: '', project: '', tag: '', billable: '', q: '', round: false, group1: 'user', group2: 'project' };
 let reportTab = 'summary', savedId = '';
+// Report filters being chosen but not applied yet (Clockify-style "Apply filter"). null = nothing waiting.
+let pending = null;
+const FILTER_KEYS = ['user', 'group', 'client', 'project', 'tag', 'billable', 'q'];
 const saveForm = { name: '', shared: false };
 const live = (kind, list, keep) => list.filter(x => x.id == keep || !data.archived.some(a => a.kind === kind && a.id === x.id));
 const isAdmin = () => data.me.role !== 'member';
@@ -197,7 +200,7 @@ async function tracker() {
       status !== 'open' && el('span', { className: 'chip' }, status),
       (status === 'open' || status === 'rejected') && button('Submit for approval', act('submit'), 'link'),
       status === 'submitted' && button('Withdraw', act('withdraw'), 'link'),
-      el('span', { className: 'grow' }), 'Week total:', el('span', { className: 'time' }, duration(sum(list)))));
+      el('span', { className: 'spacer' }), 'Week total:', el('span', { className: 'time' }, duration(sum(list)))));
     const days = Map.groupBy(list, e => e.day);
     for (const [day, items] of days) {
       out.push(card(el('div', { className: 'bar head' }, dayLabel(day),
@@ -306,18 +309,40 @@ async function reports() {
   const step = n => () => { shiftRange(n); return render(); };
   const chosen = [['user', data.users], ['group', data.groups], ['client', data.clients], ['project', data.projects], ['tag', data.tags]]
     .map(([k, list]) => list.find(x => x.id == filters[k])?.name).filter(Boolean);
-  const bar = el('div', { className: 'bar' },
+  // Dates move straight away (as in Clockify); the other filters wait for "Apply filter".
+  const dates = el('div', { className: 'bar range noprint' },
     select(Object.keys(ranges).map(k => [k, k]), current, v => { if (v) [filters.from, filters.to] = ranges[v]; return render(); }, 'Custom range'),
-    button('‹', step(-1)), date('from'), 'to', date('to'), button('›', step(1)),
-    data.users.length > 1 ? pick('user', data.users, 'All team') : null,
-    data.groups.length ? pick('group', data.groups, 'All groups') : null,
-    pick('client', data.clients, 'All clients'), pick('project', data.projects, 'All projects'), pick('tag', data.tags, 'All tags'),
-    select([['yes', 'Billable only'], ['no', 'Non-billable only']], filters.billable, set('billable'), 'Billable and non-billable'),
-    el('input', { type: 'search', placeholder: 'Description contains… (press Enter)', value: filters.q, onchange: guard(e => set('q')(e.target.value)) }),
-    check('Rounding (up to 15 min)', filters.round, set('round')),
-    el('strong', { className: 'printonly' }, `AmplifyOps time report: ${filters.from} to ${filters.to}`
-      + (chosen.length ? ` · ${chosen.join(' · ')}` : '') + (filters.round ? ' · rounded up to 15 min' : '')));
-  const exports = el('div', { className: 'bar noprint' }, 'Export:',
+    button('‹', step(-1)), date('from'), 'to', date('to'), button('›', step(1)));
+  const staged = pending ?? Object.fromEntries(FILTER_KEYS.map(k => [k, filters[k]]));
+  const waiting = () => FILTER_KEYS.some(k => staged[k] !== filters[k]);
+  const applyBtn = button('Apply filter', () => { Object.assign(filters, staged); pending = null; savedId = ''; return render(); }, 'apply');
+  const stage = key => v => {
+    pending = staged; staged[key] = v;
+    applyBtn.classList.toggle('hot', waiting());
+    chip.forEach(c => c.classList.toggle('set', !!staged[c.dataset.key]));
+  };
+  const chipOf = (key, node) => { node.dataset.key = key; node.classList.add('chip'); if (staged[key]) node.classList.add('set'); return node; };
+  const chip = [
+    data.users.length > 1 ? chipOf('user', select(data.users.map(x => [x.id, x.name]), staged.user, stage('user'), 'Team')) : null,
+    data.groups.length ? chipOf('group', select(data.groups.map(x => [x.id, x.name]), staged.group, stage('group'), 'Group')) : null,
+    chipOf('client', select(data.clients.map(x => [x.id, x.name]), staged.client, stage('client'), 'Client')),
+    chipOf('project', select(data.projects.map(x => [x.id, x.name]), staged.project, stage('project'), 'Project')),
+    chipOf('tag', select(data.tags.map(x => [x.id, x.name]), staged.tag, stage('tag'), 'Tag')),
+    chipOf('billable', select([['yes', 'Billable'], ['no', 'Non-billable']], staged.billable, stage('billable'), 'Status')),
+    chipOf('q', el('input', { type: 'search', placeholder: 'Description', value: staged.q,
+      oninput: e => stage('q')(e.target.value), onkeydown: e => { if (e.key === 'Enter') applyBtn.click(); } })),
+  ].filter(Boolean);
+  applyBtn.classList.toggle('hot', waiting());
+  const anySet = FILTER_KEYS.some(k => filters[k]);
+  const bar = el('div', { className: 'bar filters noprint' }, el('span', { className: 'muted' }, 'FILTER'), chip,
+    el('span', { className: 'spacer' }),
+    anySet || pending ? button('Clear', () => { pending = null; savedId = ''; Object.assign(filters, clear); return render(); }, 'link') : null,
+    applyBtn);
+  const printTitle = el('strong', { className: 'printonly' }, `AmplifyOps time report: ${filters.from} to ${filters.to}`
+    + (chosen.length ? ` · ${chosen.join(' · ')}` : '') + (filters.round ? ' · rounded up to 15 min' : ''));
+  const menu = (label, ...items) => el('details', { className: 'menu rmenu noprint' }, el('summary', {}, label),
+    el('div', { className: 'menu-body' }, ...items));
+  const exportsList = [
     el('a', { href: `/api/export.csv?${query()}`, title: 'Every entry, with the same columns as Clockify’s Detailed CSV' }, 'Detailed CSV (Clockify layout)'),
     button('Summary CSV', () => download(`Time_Report_Summary_${filters.from}_${filters.to}.csv`, [summaryHead, ...flat]), 'link'),
     button('Excel (summary + detailed)', async () => {
@@ -327,12 +352,13 @@ async function reports() {
       if (!res.ok) throw new Error((await res.json()).error);
       saveFile(`Time_Report_${filters.from}_${filters.to}.xlsx`, URL.createObjectURL(await res.blob()));
     }, 'link'),
-    button('Print / save as PDF', () => window.print(), 'link'));
+    button('Print / save as PDF', () => window.print(), 'link')];
+  const exports = menu('Export ▾', ...exportsList);
   // Saved reports: a named set of filters. A named range such as "This month" stays relative; other dates are kept as picked.
   const picked = data.reports.find(r => r.id == savedId);
   const clear = { user: '', group: '', client: '', project: '', tag: '', billable: '', q: '', round: false };
   const applySaved = id => {
-    savedId = id;
+    savedId = id; pending = null;
     const r = data.reports.find(x => x.id == id);
     if (!r) return render();
     const { tab, range, ...s } = r.settings;
@@ -351,12 +377,14 @@ async function reports() {
     savedId = String((await api('POST', 'reports', { name: saveForm.name, shared: saveForm.shared, settings })).id);
     return refresh();
   };
-  const saved = el('div', { className: 'bar noprint' }, 'Saved reports:',
-    data.reports.length ? select(data.reports.map(r => [r.id, r.name + (r.shared ? ' (shared)' : '')]), savedId, applySaved, 'Choose…') : null,
+  // Saving is optional: a small menu for filters you use often.
+  const saved = menu(picked ? `View: ${picked.name} ▾` : 'Saved views ▾',
+    data.reports.length ? select(data.reports.map(r => [r.id, r.name + (r.shared ? ' (shared)' : '')]), savedId, applySaved, 'Open a saved view…') : null,
+    el('div', { className: 'muted' }, 'Save the current filters:'),
     input(saveForm.name, v => { saveForm.name = v; }, { placeholder: 'Name this view', maxLength: 60 }),
     isAdmin() ? check('Share with everyone', saveForm.shared, v => { saveForm.shared = v; }) : null,
     button('Save view', saveView),
-    picked && (picked.mine || isAdmin()) ? button('Delete', async () => {
+    picked && (picked.mine || isAdmin()) ? button(`Delete “${picked.name}”`, async () => {
       await api('DELETE', `reports/${picked.id}`);
       savedId = ''; saveForm.name = '';
       return refresh();
@@ -367,7 +395,9 @@ async function reports() {
       const earned = entries.reduce((t, e) => t + e.amount, 0), spent = entries.reduce((t, e) => t + e.cost, 0);
       return el('span', {}, `Amount: ${usd(earned)}   Cost: ${usd(spent)}   Profit: `, el('b', {}, usd(earned - spent)),
         earned ? ` (${Math.round((earned - spent) / earned * 100) || 0}% margin)` : '');
-    })() : null);
+    })() : null,
+    el('span', { className: 'spacer' }),
+    el('span', { className: 'noprint' }, check('Rounding (up to 15 min)', filters.round, set('round'))));
 
   const days = [];
   for (let d = filters.from; d <= filters.to && days.length < 92; d = addDays(d, 1)) days.push(d);
@@ -399,7 +429,7 @@ async function reports() {
   const drill = (name, list) => drillKey && list[0][drillKey]
     ? el('button', { type: 'button', className: 'link strong', title: 'Show these entries', textContent: name, onclick: guard(() => {
       filters[filters.group1] = String(list[0][drillKey]);
-      reportTab = 'detailed';
+      reportTab = 'detailed'; pending = null;
       return render();
     }) })
     : el('b', {}, name);
@@ -451,12 +481,20 @@ async function reports() {
   const detail = entries.map(e => [e.day, el('span', { className: 'clocks' }, span(e)), e.user, e.description,
     el('span', {}, dot(e.color), e.project || '', e.task ? ` / ${e.task}` : ''), e.client || '', e.tag, e.billable ? 'Yes' : 'No',
     el('span', { className: 'time' }, duration(e.seconds)), hours(e.seconds), e.requester, e.area]);
-  const tabs = el('div', { className: 'bar' }, [['summary', 'Summary'], ['detailed', 'Detailed'], ['weekly', 'Weekly']].map(([key, label]) =>
+  const tabButtons = el('div', { className: 'tabs' }, [['summary', 'Summary'], ['detailed', 'Detailed'], ['weekly', 'Weekly']].map(([key, label]) =>
     button(label, () => {
       reportTab = key;
-      if (key === 'weekly') { filters.from = weekOf(filters.to); filters.to = addDays(filters.from, 6); }
+      if (key === 'weekly') { // this week if it is in the range, otherwise the range's first week
+        filters.from = weekOf(today >= filters.from && today <= filters.to ? today : filters.from); filters.to = addDays(filters.from, 6);
+      }
       return render();
     }, reportTab === key ? 'on' : '')));
+  // Admins are told plainly when Clockify is not connected, because then nothing new arrives from it.
+  const unlinked = isAdmin() && data.clockify && !data.clockify_master
+    ? el('div', { className: 'note warn noprint' }, 'Clockify is not connected, so new Clockify time is not coming in. ',
+      button('Connect it on the Clockify screen', () => { view = 'clockify'; return render(); }, 'link'))
+    : null;
+  const tabs = [unlinked, el('div', { className: 'bar reporttop' }, tabButtons, saved, el('span', { className: 'spacer' }), dates, exports), printTitle];
   if (reportTab === 'weekly') {
     const start = weekOf(filters.from);
     const week = [0, 1, 2, 3, 4, 5, 6].map(n => addDays(start, n));
@@ -465,7 +503,7 @@ async function reports() {
       el('b', {}, duration(sum(list)))];
     const lines = [...Map.groupBy(inWeek, e => e[filters.group1] || '(none)')].map(([name, list]) => [name, ...cells(list)]);
     const move = n => () => { filters.from = addDays(start, n); filters.to = addDays(start, n + 6); return render(); };
-    return [tabs, card(bar, saved, exports, el('div', { className: 'bar head' }, button('‹ Previous week', move(-7), 'link'),
+    return [...tabs, card(bar), card(el('div', { className: 'bar head' }, button('‹ Previous week', move(-7), 'link'),
       `Week of ${start}`, button('Next week ›', move(7), 'link')),
       el('div', { className: 'bar' }, 'Rows:', select(Object.entries(keys), filters.group1, set('group1'))),
       table([keys[filters.group1], ...week.map(d => new Date(d + 'T12:00').toDateString().slice(0, 10)), 'Total'],
@@ -473,8 +511,8 @@ async function reports() {
   }
   const detailed = card(el('div', { className: 'bar head' }, `Detailed · ${entries.length} entries`),
     table(['Date', 'Time', 'User', 'Description', 'Project', 'Client', 'Tags', 'Billable', 'Duration', 'Decimal', 'Requester', 'Delivery Area'], detail));
-  if (reportTab === 'detailed') return [tabs, card(bar, saved, exports, totals), detailed];
-  return [tabs, card(bar, saved, exports, totals, chart),
+  if (reportTab === 'detailed') return [...tabs, card(bar), card(totals), detailed];
+  return [...tabs, card(bar), card(totals, chart),
     card(grouping, table(['Title', 'Duration', 'Decimal', 'Billable', 'Share', ...(money ? ['Amount', 'Cost', 'Profit', 'Margin'] : [])], groups),
       entries.length ? el('div', { className: 'pie' }, el('div', { className: 'donut', style: `background:conic-gradient(${slices.join(',')})` }),
         el('div', {}, first.map(([name, list], i) => el('div', {}, dot(palette[i % palette.length]), `${name} · ${hours(sum(list))}h`)))) : null),
@@ -922,7 +960,7 @@ let drawing = 0;
 async function render() {
   const turn = ++drawing;
   $('nav').replaceChildren(...Object.entries(screens).filter(([, s]) => !s[2] || s[2]()).map(([key, s]) =>
-    button(s[0], () => { view = key; editing = null; projectForm = null; notifyForm = null; return render(); }, key === view ? 'on' : '')));
+    button(s[0], () => { view = key; editing = null; projectForm = null; notifyForm = null; pending = null; return render(); }, key === view ? 'on' : '')));
   $('who').replaceChildren(`${data.me.name} (${data.me.role}) `, button(hosted() ? 'Sign out' : 'Switch user', async () => {
     if (hosted()) await window.auth.logout(); else await api('POST', 'logout', {});
     await signIn();
