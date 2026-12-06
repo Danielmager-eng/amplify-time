@@ -857,6 +857,11 @@ async function api(db: Db, user: any, method: string, parts: string[], q: any, b
       return {}; // the key itself is never written to the log or sent back
     }
     if (route === "PUT clockify") return clock.setPush(db, body.push);
+    if (route === "POST clockify" && body.remove_extra) { // entries here that the last sync found nowhere in Clockify
+      const n = await clock.removeExtra(db);
+      await log(db, user, `Removed ${n} entries that are not in Clockify`);
+      return { removed: n };
+    }
     if (route === "POST clockify") {
       const r = await clock.sync(db, body.days, !!body.push);
       await log(db, user, `Clockify sync: ${r.pulled} brought in, ${r.matched} matched, ${r.updated} updated, ${r.removed} removed, ${r.sent} sent`);

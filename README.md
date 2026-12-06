@@ -65,4 +65,3 @@ to the browser. The environment variables `CLOCKIFY_API_KEY`, `CLOCKIFY_WORKSPAC
 ## Not built yet
 - Scheduled reports
 - Renaming or removing tasks and groups
-- Calendar view

@@ -419,6 +419,32 @@ test("Clockify sync brings entries in once, matches imported ones, and sends new
     assert.equal(await status(RUTH, "DELETE", `entries/${fromClockify.id}`), 409);
     assert.equal(await status(AVI, "PUT", "clockify", { push: true }), 200);
     assert.equal((await call(AVI, "GET", "clockify"))[1].push, true);
+    assert.equal(await status(AVI, "PUT", "clockify", { push: false }), 200);
+
+    // A CSV copy whose times were changed in Clockify later is matched by person, day and description, not copied again
+    await call(AVI, "PUT", "clockify", { push: false });
+    const count = async () => (await call(RUTH, "GET", "entries"))[1].length;
+    const before = await count();
+    await call(RUTH, "POST", "entries", { description: "Moved later in Clockify", project_id: project, tag_ids: [tag], start: t0 + 40000, end: t0 + 43600, tz: 0 });
+    theirs.push({ id: "c4", description: "Moved later in Clockify", billable: true, timeInterval: { start: iso(t0 + 40600), end: iso(t0 + 42400) } });
+    [code, r] = await call(AVI, "POST", "clockify", { days: 7 });
+    assert.deepEqual([r.pulled, r.matched, r.updated], [0, 1, 1]);
+    assert.equal(await count(), before + 1);
+    assert.equal((await call(RUTH, "GET", "entries"))[1].find((e) => e.description === "Moved later in Clockify").seconds, 1800);
+    // A leftover exact copy of an entry that is already linked is removed
+    theirs.push({ id: "c5", description: "Weekly sync", billable: true, timeInterval: { start: iso(t0 + 50000), end: iso(t0 + 51800) } });
+    await call(AVI, "POST", "clockify", { days: 7 });
+    await call(RUTH, "POST", "entries", { description: "Weekly sync", project_id: project, tag_ids: [tag], start: t0 + 50300, end: t0 + 52100, tz: 0 });
+    const withCopy = await count();
+    [code, r] = await call(AVI, "POST", "clockify", { days: 7 });
+    assert.deepEqual([r.pulled, r.matched, r.removed], [0, 0, 1]);
+    assert.equal(await count(), withCopy - 1);
+    // Anything else here that Clockify does not have is listed for an admin, and removed only when asked
+    const listed = (await call(AVI, "GET", "clockify"))[1].extra;
+    assert.deepEqual(listed.map((e) => e.description), ["project unknown to clockify"]);
+    assert.equal(await status(RUTH, "POST", "clockify", { remove_extra: true }), 403);
+    assert.deepEqual((await call(AVI, "POST", "clockify", { remove_extra: true }))[1], { removed: 1 });
+    assert.equal((await call(AVI, "GET", "clockify"))[1].extra.length, 0);
   } finally {
     Object.assign(clockify, real);
   }

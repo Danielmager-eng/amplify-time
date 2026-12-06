@@ -237,3 +237,30 @@ button.apply.hot{background:#03a9f4;box-shadow:none}
 .erow:hover{background:#fafcfd}
 .note.warn{border-radius:2px;font-size:12px;padding:8px 12px}
 @media (max-width:799px){.erow{padding:8px 10px}.erow>div{align-self:auto}.euser,.ewhen,.edur{border:0;width:auto;padding:0 8px 0 0}}
+/* Calendar (week and day), Clockify-style */
+.calendar{padding:0;overflow:hidden}
+.calhead{display:flex;background:#e4eaee;border-bottom:1px solid #c6d2d9}
+.calgutter{width:64px;flex:none}
+.calday{flex:1;text-align:center;font-size:11px;color:#333;padding:6px 0;border-left:1px solid #d5dde2}
+.calday.today{color:#03a9f4}
+.caltotal{font-size:10px;color:#666}
+.calday.today .caltotal{color:#03a9f4}
+.calbody{display:flex;height:calc(100vh - 230px);min-height:420px;overflow-y:auto;position:relative}
+.calhour{font-size:10px;color:#999;text-align:right;padding-right:8px;transform:translateY(-6px);box-sizing:border-box}
+.calcol{flex:1;position:relative;border-left:1px solid #e4eaee;cursor:copy;
+  background-image:repeating-linear-gradient(to bottom,transparent 0,transparent 43px,#eef2f4 43px,#eef2f4 44px)}
+.calcol.today{background-color:#fafdff}
+.oneday .calcol{cursor:copy}
+.calentry{position:absolute;background:#eef2f5;border-left:3px solid #999;padding:3px 6px;font-size:11px;overflow:hidden;cursor:default;box-sizing:border-box;line-height:1.35}
+.calentry.mine{cursor:pointer}
+.calentry.mine:hover{background:#e3eaef}
+.calentry.running{background:#e1f5fe}
+.caldesc{color:#333;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.calproj{font-size:10px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.caldur{position:absolute;bottom:3px;left:6px;right:6px;display:flex;justify-content:space-between;align-items:center;font-size:10px;color:#333}
+.caldur .ebill{width:auto;border:0;font-size:12px}
+.calnow{position:absolute;left:0;right:0;height:2px;background:#03a9f4;pointer-events:none}
+.calnow::before{content:"";position:absolute;left:-4px;top:-3px;width:8px;height:8px;border-radius:50%;background:#03a9f4}
+.datebox{position:relative;height:32px;display:flex;align-items:center;gap:8px;min-width:200px;padding:0 12px;background:#fff;border:1px solid #c6d2d9;font-size:12px;cursor:pointer}
+.datebox input{position:absolute;inset:0;opacity:0;cursor:pointer;height:auto;border:0}
+@media(max-width:799px){.calgutter{width:40px}.calday{font-size:9px}.calbody{height:70vh}}

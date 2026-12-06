@@ -99,7 +99,13 @@ export async function status(db: Db) {
   const last = await setting(db, "clockify_sync");
   const out: any = { connected: !!clockify.key(), hint: clockify.key().slice(-4), from_app: !!saved.key,
     push: (await setting(db, "clockify_push")) === "on", last: last ? JSON.parse(last) : null, workspaces: [], workspace: clockify.workspace(), error: "",
-    linked: (await db.one("select count(*)::int n from entries where clockify_id is not null")).n };
+    linked: (await db.one("select count(*)::int n from entries where clockify_id is not null")).n, extra: [] };
+  const ids = out.last?.extra ?? [];
+  if (ids.length) {
+    out.extra = await db.rows(`select e.id,e.day,e.start,e."end",e.description,u.name person,p.name project
+      from entries e join users u on u.id=e.user_id left join projects p on p.id=e.project_id
+      where e.id = any(?::int[]) and e.clockify_id is null order by e.start desc`, ids);
+  }
   if (out.connected) {
     try {
       out.workspaces = (await call("GET", "/workspaces")).map((w: any) => ({ id: w.id, name: w.name }));
@@ -113,6 +119,17 @@ export async function status(db: Db) {
 export async function setPush(db: Db, on: any) {
   await save(db, "clockify_push", on ? "on" : "off");
   return {};
+}
+
+/** Deletes the entries the last sync found here but nowhere in Clockify (still unlinked). Returns how many. */
+export async function removeExtra(db: Db) {
+  const last = await setting(db, "clockify_sync");
+  const result = last ? JSON.parse(last) : null;
+  const ids: number[] = result?.extra ?? [];
+  if (!ids.length) return 0;
+  const gone = await db.rows(`delete from entries where id = any(?::int[]) and clockify_id is null returning id`, ids);
+  await save(db, "clockify_sync", JSON.stringify({ ...result, extra: [] }));
+  return gone.length;
 }
 
 /** One sync. `days` back from today; `push` also sends new entries made here to Clockify. `by` is the admin id for notes. */
@@ -134,7 +151,7 @@ export async function sync(db: Db, days: number, push: boolean) {
   // ---- pull: Clockify -> here. Clockify is the master: what it holds is what ends up here, one for one. ----
   const since = Math.floor(from.getTime() / 1000);
   const local = await db.rows(
-    `select e.id,e.user_id,e.start,e."end",e.description,e.project_id,e.task_id,e.billable,e.clockify_id,
+    `select e.id,e.user_id,e.start,e."end",e.description,e.project_id,e.task_id,e.billable,e.clockify_id,e.day,
        coalesce((select string_agg(x.tag_id::text, ',' order by x.tag_id) from entry_tags x where x.entry_id=e.id),'') tags
      from entries e where e."end" is not null and e.start>=?`, since - 86400);
   const linked = new Map(local.filter((e) => e.clockify_id).map((e) => [e.clockify_id, e]));
@@ -189,6 +206,8 @@ export async function sync(db: Db, days: number, push: boolean) {
     return true;
   };
   const adopt: any[][] = [], fresh: any[][] = [], freshTags: number[][] = [];
+  const taken = new Set<number>(), later: any[] = [], theirList: any[] = [];
+  const near = (a: number, b: number) => Math.abs(a - b) < 12 * 3600; // same working day, whatever the time zone
   const seen = new Set<string>(), matched = new Set(theirs.map((u: any) => mine.get(lower(u.email))));
   let updated = 0, removed = 0;
   const lists = await Promise.all(theirs.map((u: any) =>
@@ -207,14 +226,28 @@ export async function sync(db: Db, days: number, push: boolean) {
           coalesce((select string_agg(x.tag_id::text, ',' order by x.tag_id) from entry_tags x where x.entry_id=e.id),'') tags
           from entries e where e.clockify_id=?`, t.id);
       }
+      theirList.push(w);
       if (!row) {
         row = unlinked.get(`${owner}|${w.start}|${w.end}`)?.shift();
-        if (row) adopt.push([row.id, t.id]);
+        if (row) { adopt.push([row.id, t.id]); taken.add(row.id); }
       }
       if (row) { if (await align(row, w)) updated++; continue; }
-      fresh.push([owner, w.description, w.project, w.task, w.billable, w.start, w.end, w.tz, w.day, t.id]);
-      freshTags.push(w.tagIds);
+      later.push([t, w]);
     }
+  }
+  // Second chance for entries with no exact match, e.g. a CSV-imported entry whose times were changed in Clockify
+  // afterwards: same person, same description and the same day is the same entry (the closest start wins).
+  const spare = local.filter((e) => !e.clockify_id && !taken.has(e.id));
+  for (const [t, w] of later) {
+    const options = spare.filter((e) => !taken.has(e.id) && e.user_id === w.owner && near(e.start, w.start) && lower(e.description) === lower(w.description));
+    const row = options.sort((a, b) => Math.abs(a.start - w.start) - Math.abs(b.start - w.start))[0];
+    if (row) {
+      taken.add(row.id); adopt.push([row.id, t.id]);
+      if (await align(row, w)) updated++;
+      continue;
+    }
+    fresh.push([w.owner, w.description, w.project, w.task, w.billable, w.start, w.end, w.tz, w.day, t.id]);
+    freshTags.push(w.tagIds);
   }
   for (let i = 0; i < adopt.length; i += 500) {
     const part = adopt.slice(i, i + 500);
@@ -222,6 +255,16 @@ export async function sync(db: Db, days: number, push: boolean) {
   }
   const ids = await bulk(db, `insert into entries(user_id,description,project_id,task_id,billable,start,"end",tz,day,clockify_id)`, fresh, "returning id");
   await bulk(db, "insert into entry_tags", freshTags.flatMap((list, i) => list.map((tag) => [ids[i], tag])), "on conflict do nothing");
+  // Entries here, for people in Clockify, that match nothing in Clockify. An exact copy of a Clockify entry (same person,
+  // day, description and length) is a leftover duplicate and is removed; the rest are listed on the Clockify screen.
+  const extra: number[] = [], copied = new Set<any>();
+  for (const e of spare) {
+    if (taken.has(e.id) || e.start < since || !matched.has(e.user_id)) continue;
+    const twin = theirList.find((w) => !copied.has(w) && w.owner === e.user_id && near(w.start, e.start)
+      && w.end - w.start === e.end - e.start && lower(w.description) === lower(e.description));
+    if (twin) { copied.add(twin); await db.run("delete from entries where id=? and clockify_id is null", e.id); removed++; }
+    else extra.push(e.id);
+  }
   // Linked entries Clockify no longer lists: each is asked for by its id first, so only a truly deleted one is removed here.
   const missing = local.filter((e) => e.clockify_id && e.start >= since && matched.has(e.user_id) && !seen.has(e.clockify_id));
   for (const e of missing.slice(0, 60)) {
@@ -275,7 +318,7 @@ export async function sync(db: Db, days: number, push: boolean) {
     }
     left = (await db.one(`select count(*)::int n from entries where clockify_id is null and "end" is not null and day>=?`, fromDay)).n;
   }
-  const result = { at: Math.floor(Date.now() / 1000), days, pulled: fresh.length, matched: adopt.length, updated, removed, sent, waiting: left, pushed: push, skipped, error };
+  const result = { at: Math.floor(Date.now() / 1000), days, pulled: fresh.length, matched: adopt.length, updated, removed, sent, waiting: left, pushed: push, skipped, error, extra: extra.slice(0, 300) };
   await save(db, "clockify_sync", JSON.stringify(result));
   return result;
 }

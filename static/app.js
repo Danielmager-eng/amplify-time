@@ -940,7 +940,19 @@ async function clockifyScreen() {
       l?.error ? el('div', { className: 'warn' }, `Stopped early: ${l.error}`) : null,
       l ? Object.entries(l.skipped).map(([why, n]) => el('div', {}, `Skipped ${n}: ${why}`)) : null,
       el('div', {}, 'For now Clockify is the master. Every hour, entries from the last 60 days are made to match it one for one: new ones are brought in, edited ones are updated here, and ones deleted in Clockify are removed here, including in approved weeks. Each entry is tracked by its unique Clockify id, so nothing is copied twice.'),
-      el('div', {}, 'A change made here to an entry that came from Clockify is overwritten at the next sync, so make edits in Clockify. Entries made only here are left alone, and go to Clockify only if you send them (at most 40 per run).'))), box];
+      el('div', {}, 'A change made here to an entry that came from Clockify is overwritten at the next sync, so make edits in Clockify. Entries made only here are left alone, and go to Clockify only if you send them (at most 40 per run).'))),
+    c.extra.length ? card(
+      el('div', { className: 'bar head' }, `${c.extra.length} entries here are not in Clockify`, el('span', { className: 'spacer' }),
+        button(`Remove these ${c.extra.length}`, async () => {
+          if (!confirm(`Delete these ${c.extra.length} entries from Amplify Time? Clockify is not changed.`)) return;
+          const r = await api('POST', 'clockify', { remove_extra: true });
+          await refresh();
+          say(`Removed ${r.removed} entries.`, true);
+        }, 'primary')),
+      el('div', { className: 'note' }, 'The last sync found these for people who are in Clockify, but Clockify has nothing like them. They are usually old copies from the CSV import of entries later changed or deleted in Clockify. If any was made here on purpose, send it to Clockify instead.'),
+      table(['Date', 'Time', 'User', 'Description', 'Project', 'Duration'], c.extra.map(e => [e.day,
+        `${clock12(new Date(e.start * 1000))} - ${clock12(new Date(e.end * 1000))}`, e.person, e.description, e.project || '', duration(e.end - e.start)]))) : null,
+    box];
 }
 
 // Links projects to HubSpot Service records and sends each project's hours there. Only in the hosted build.
@@ -972,8 +984,114 @@ async function hubspotScreen() {
       p.hubspot_service_id || '', async v => { await api('PUT', `hubspot/${p.id}`, { service_id: v }); await refresh(); }, 'Not linked')]))), box];
 }
 
+// Calendar: a week (or one day) of entries laid out on the clock, as in Clockify. Click an empty spot to add time
+// there, or an entry to change it.
+let cal = { mode: 'week', day: '', user: '', form: null };
+const HOUR = 44; // pixels per hour
+async function calendar() {
+  const today = iso(new Date());
+  cal.day ||= today;
+  cal.user ||= String(data.me.id);
+  const first = cal.mode === 'week' ? weekOf(cal.day) : cal.day;
+  const days = cal.mode === 'week' ? [0, 1, 2, 3, 4, 5, 6].map(n => addDays(first, n)) : [first];
+  const entries = await api('GET', `entries?from=${first}&to=${days.at(-1)}&user=${cal.user}`);
+  const mine = cal.user == data.me.id;
+  const nowS = Math.floor(Date.now() / 1000);
+  const move = n => () => { cal.day = addDays(cal.day, n * days.length); cal.form = null; return render(); };
+  const nice = d => new Date(d + 'T12:00').toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
+  const label = cal.mode === 'week'
+    ? (days.includes(today) ? 'This week' : `${nice(days[0])} - ${nice(days[6])}`)
+    : (first === today ? 'Today' : nice(first));
+  const top = el('div', { className: 'bar reporttop' },
+    el('div', { className: 'tabs' }, ['week', 'day'].map(m => button(m === 'week' ? 'Week' : 'Day', () => { cal.mode = m; cal.form = null; return render(); }, cal.mode === m ? 'on' : ''))),
+    el('span', { className: 'spacer' }),
+    data.users.length > 1 ? select(data.users.map(u => [u.id, u.id == data.me.id ? `${u.name} (me)` : u.name]), cal.user,
+      v => { cal.user = v || String(data.me.id); cal.form = null; return render(); }) : null,
+    el('div', { className: 'range' },
+      el('label', { className: 'datebox' }, el('span', { className: 'cal' }), label,
+        el('input', { type: 'date', value: cal.day, onclick: e => { try { e.target.showPicker(); } catch { /* older browser */ } }, onchange: guard(e => { if (e.target.value) { cal.day = e.target.value; cal.form = null; } return render(); }) })),
+      button('‹', move(-1), 'stepper'), button('›', move(1), 'stepper')));
+
+  // The add/change box above the calendar.
+  let editor = null;
+  if (cal.form) {
+    const f = cal.form;
+    editor = card(enterKey(el('div', { className: 'bar' }, fields(f), timeInputs(f),
+      button(f.id ? 'Save' : 'Add', async () => {
+        if (f.id) await api('PUT', `entries/${f.id}`, payload({ ...f, ...times(f) }));
+        else await api('POST', 'entries', payload({ ...f, ...times(f) }));
+        cal.form = null;
+        await refresh();
+      }, 'primary'),
+      f.id ? button('Delete', async () => {
+        if (confirm('Delete this entry?')) { await api('DELETE', `entries/${f.id}`); cal.form = null; await refresh(); }
+      }, 'link') : null,
+      button('Cancel', () => { cal.form = null; return render(); }, 'link'))));
+  }
+
+  const open = e => {
+    if (!mine) return;
+    if (data.clockify_master && e.clockify_id) return say('This entry comes from Clockify. Change it in Clockify; it updates here within the hour.');
+    if (e.end === null) return say('This timer is still running. Stop it on the Time tracker screen.');
+    const s = new Date(e.start * 1000), t = new Date(e.end * 1000);
+    cal.form = { ...e, tag_ids: e.tag_ids ?? [], date: iso(s), from: hhmm(s), to: hhmm(t) };
+    return render();
+  };
+  const add = (day, ev) => {
+    if (!mine) return;
+    const minutes = Math.max(0, Math.min(23 * 60, Math.floor(ev.offsetY / HOUR * 4) * 15)); // to the quarter hour
+    const at = m => `${pad(Math.floor(m / 60))}:${pad(m % 60)}`;
+    cal.form = { ...blank(), date: day, from: at(minutes), to: at(Math.min(minutes + 60, 23 * 60 + 59)) };
+    return render();
+  };
+
+  const head = el('div', { className: 'calhead' }, el('div', { className: 'calgutter' }),
+    days.map(d => {
+      const list = entries.filter(e => e.day === d);
+      return el('div', { className: 'calday' + (d === today ? ' today' : '') },
+        el('div', {}, new Date(d + 'T12:00').toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric' })),
+        el('div', { className: 'caltotal' }, duration(sum(list))));
+    }));
+  const hours = el('div', { className: 'calgutter' }, [...Array(24).keys()].map(h =>
+    el('div', { className: 'calhour', style: `height:${HOUR}px` }, h ? clock12(new Date(2000, 0, 1, h)).replace(':00', ':00') : '')));
+  const columns = days.map(d => {
+    const dayStart = new Date(d + 'T00:00').getTime() / 1000;
+    const list = entries.filter(e => e.start < dayStart + 86400 && (e.end ?? nowS) > dayStart)
+      .sort((a, b) => a.start - b.start);
+    // Side-by-side lanes for entries that overlap.
+    const lanes = [];
+    const placed = list.map(e => {
+      const end = e.end ?? nowS;
+      let lane = lanes.findIndex(last => last <= e.start);
+      if (lane < 0) { lane = lanes.length; lanes.push(0); }
+      lanes[lane] = end;
+      return { e, lane, end };
+    });
+    const width = 100 / Math.max(1, lanes.length);
+    return el('div', { className: 'calcol' + (d === today ? ' today' : ''), style: `height:${24 * HOUR}px`, onclick: guard(ev => ev.target.classList.contains('calcol') ? add(d, ev) : null) },
+      placed.map(({ e, lane, end }) => {
+        const from = Math.max(e.start, dayStart), to = Math.min(end, dayStart + 86400);
+        const h = Math.max(18, (to - from) / 3600 * HOUR);
+        return el('div', { className: 'calentry' + (e.end === null ? ' running' : '') + (mine ? ' mine' : ''),
+          style: `top:${(from - dayStart) / 3600 * HOUR}px;height:${h}px;left:calc(${lane * width}% + 2px);width:calc(${width}% - 6px);border-left-color:${e.color || '#999'}`,
+          title: `${e.description}\n${e.project || 'No project'}${e.client ? ' - ' + e.client : ''}\n${span12(e)}`,
+          onclick: guard(() => open(e)) },
+          el('div', { className: 'caldesc' }, e.description || '(no description)'),
+          h > 30 ? el('div', { className: 'calproj', style: `color:${e.color || '#999'}` }, e.project || 'No project', e.client ? el('span', { className: 'muted' }, ` - ${e.client}`) : null) : null,
+          h > 48 ? el('div', { className: 'caldur' }, el('span', { className: 'ebill' + (e.billable ? ' on' : '') }, '$'), duration((e.end ?? nowS) - e.start)) : null);
+      }),
+      d === today ? el('div', { className: 'calnow', style: `top:${(nowS - dayStart) / 3600 * HOUR}px` }) : null);
+  });
+  const body = el('div', { className: 'calbody', onscroll: e => { cal.scroll = e.target.scrollTop; } }, hours, columns);
+  const grid = el('div', { className: 'card calendar' + (cal.mode === 'day' ? ' oneday' : '') }, head, body);
+  setTimeout(() => { body.scrollTop = cal.scroll ?? 7 * HOUR; }, 0); // opens at 7 AM, then stays where you scrolled
+  return [top, editor, grid,
+    mine ? el('div', { className: 'note' }, 'Click an empty spot to add time there; click an entry to change it.') : null];
+}
+const span12 = e => e.end ? `${clock12(new Date(e.start * 1000))} - ${clock12(new Date(e.end * 1000))}` : 'running';
+
 // third item: who sees the menu link (the server enforces access on its own)
-const screens = { tracker: ['Time tracker', tracker], dashboard: ['Dashboard', dashboard], reports: ['Reports', reports],
+const screens = { tracker: ['Time tracker', tracker], calendar: ['Calendar', calendar], dashboard: ['Dashboard', dashboard], reports: ['Reports', reports],
   approvals: ['Approvals', approvals, () => isAdmin() || data.team.length], projects: ['Projects', projects],
   team: ['Team', team, isAdmin], lists: ['Clients & tags', lists, isAdmin], importer: ['Import', importer, isAdmin],
   clockify: ['Clockify', clockifyScreen, () => isAdmin() && data.clockify !== undefined],
@@ -985,7 +1103,7 @@ let drawing = 0;
 async function render() {
   const turn = ++drawing;
   $('nav').replaceChildren(...Object.entries(screens).filter(([, s]) => !s[2] || s[2]()).map(([key, s]) =>
-    button(s[0], () => { view = key; editing = null; projectForm = null; notifyForm = null; pending = null; return render(); }, key === view ? 'on' : '')));
+    button(s[0], () => { view = key; editing = null; projectForm = null; notifyForm = null; pending = null; cal.form = null; return render(); }, key === view ? 'on' : '')));
   $('who').replaceChildren(`${data.me.name} (${data.me.role}) `, button(hosted() ? 'Sign out' : 'Switch user', async () => {
     if (hosted()) await window.auth.logout(); else await api('POST', 'logout', {});
     await signIn();
