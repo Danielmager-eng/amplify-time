@@ -1101,10 +1101,138 @@ async function calendar() {
   return [top, editor, grid,
     mine ? el('div', { className: 'note' }, 'Click an empty spot to add time there; click an entry to change it.') : null];
 }
-const span12 = e => e.end ? `${clock12(new Date(e.start * 1000))} - ${clock12(new Date(e.end * 1000))}` : 'running';
+// Timesheet: a week as a grid, one row per project and description, one box per day. Typing a total in a box adds an
+// entry for the difference, or shortens the day's latest entries (as in Clockify).
+let ts = { week: '', user: '', rows: [], adding: null };
+function parseHours(text) {
+  text = String(text).trim().toLowerCase();
+  if (!text) return 0;
+  let m;
+  if ((m = /^(\d{1,2}):(\d{1,2})(?::(\d{1,2}))?$/.exec(text))) return (+m[1]) * 3600 + (+m[2]) * 60 + (+(m[3] || 0));
+  if ((m = /^(\d+(?:\.\d+)?)\s*h?$/.exec(text))) return Math.round(+m[1] * 3600);
+  if ((m = /^(\d+)\s*m(in)?$/.exec(text))) return +m[1] * 60;
+  throw new Error(`“${text}” is not a time. Type 1:30, 1.5 or 90m.`);
+}
+async function timesheet() {
+  const today = iso(new Date());
+  ts.week ||= weekOf(today);
+  ts.user ||= String(data.me.id);
+  const days = [0, 1, 2, 3, 4, 5, 6].map(n => addDays(ts.week, n));
+  const entries = (await api('GET', `entries?from=${days[0]}&to=${days[6]}&user=${ts.user}`)).filter(e => e.end !== null);
+  const mine = ts.user == data.me.id;
+  const status = data.weeks.find(w => w.week === ts.week && w.user_id == ts.user)?.status || 'open';
+  const editable = mine && (status === 'open' || status === 'rejected');
+  const key = r => `${r.project_id}|${(r.description || '').trim().toLowerCase()}`;
+  // Rows: what was logged this week, plus rows added by hand (kept until the week changes).
+  const rows = new Map();
+  for (const e of [...entries].sort((a, b) => b.start - a.start)) {
+    const k = key(e);
+    if (!rows.has(k)) rows.set(k, { project_id: e.project_id, description: e.description, tag_ids: e.tag_ids || [], billable: e.billable,
+      task_id: e.task_id, requester: e.requester, area: e.area, list: [] });
+    rows.get(k).list.push(e);
+  }
+  for (const r of ts.rows) if (!rows.has(key(r))) rows.set(key(r), { ...r, list: [] });
+  const all = [...rows.values()].sort((a, b) => {
+    const pa = data.projects.find(p => p.id == a.project_id)?.name || '', pb = data.projects.find(p => p.id == b.project_id)?.name || '';
+    return pa.localeCompare(pb) || a.description.localeCompare(b.description);
+  });
+  const nowTz = -new Date().getTimezoneOffset();
+
+  // Change one box to `want` seconds.
+  const setCell = async (row, day, want) => {
+    const here = row.list.filter(e => e.day === day).sort((a, b) => a.start - b.start);
+    const have = sum(here);
+    if (want === have) return;
+    if (want > have) { // add the difference after the person's last entry that day (or from 9 AM)
+      const lastEnd = Math.max(0, ...entries.filter(e => e.day === day).map(e => e.end));
+      const start = lastEnd || Math.floor(new Date(day + 'T09:00').getTime() / 1000);
+      await api('POST', 'entries', payload({ ...row, start, end: start + (want - have), tz: nowTz }));
+    } else { // take time off the latest entries first
+      const locked = here.filter(e => data.clockify_master && e.clockify_id);
+      if (locked.length) throw new Error('Some of this time comes from Clockify. Change it in Clockify; it updates here within the hour.');
+      if (want === 0 && here.length > 1 && !confirm(`Delete the ${here.length} entries in this box?`)) return render();
+      let cut = have - want;
+      for (const e of here.reverse()) {
+        if (cut <= 0) break;
+        if (e.seconds <= cut) { await api('DELETE', `entries/${e.id}`); cut -= e.seconds; }
+        else { await api('PUT', `entries/${e.id}`, payload({ ...e, end: e.end - cut })); cut = 0; }
+      }
+    }
+    await refresh();
+  };
+
+  const proj = r => {
+    const p = data.projects.find(x => x.id == r.project_id);
+    const client = data.clients.find(c => c.id == p?.client_id)?.name;
+    return el('div', { className: 'tsname' },
+      el('div', {}, dot(p?.color), el('span', { style: `color:${p?.color || '#333'}` }, p?.name || 'No project'), client ? el('span', { className: 'muted' }, ` - ${client}`) : null),
+      el('div', { className: 'muted small' }, r.description || '(no description)', r.tag_ids.length ? ` · ${r.tag_ids.map(id => data.tags.find(t => t.id == id)?.name).filter(Boolean).join(', ')}` : ''));
+  };
+  const box = (r, d) => {
+    const here = r.list.filter(e => e.day === d);
+    const s = sum(here);
+    const locked = here.some(e => data.clockify_master && e.clockify_id);
+    if (!editable) return el('span', { className: 'tsval' }, s ? duration(s) : '');
+    return el('input', { className: 'tscell' + (locked ? ' locked' : ''), value: s ? duration(s) : '', placeholder: '',
+      title: locked ? 'Includes time from Clockify: you can add to it here, but change Clockify time in Clockify.' : 'Type 1:30, 1.5 or 90m',
+      onchange: guard(async ev => { try { await setCell(r, d, parseHours(ev.target.value)); } catch (err) { ev.target.value = s ? duration(s) : ''; throw err; } }),
+      onkeydown: ev => { if (ev.key === 'Enter') ev.target.blur(); } });
+  };
+  const dayTotal = d => sum(entries.filter(e => e.day === d));
+  const head = el('tr', {}, el('th', {}, 'Projects'), days.map(d => el('th', { className: 'tsday' + (d === today ? ' today' : '') },
+    new Date(d + 'T12:00').toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric' }))), el('th', { className: 'tsday' }, 'Total'), el('th', {}));
+  const lines = all.map(r => el('tr', {}, el('td', {}, proj(r)), days.map(d => el('td', { className: 'tsd' }, box(r, d))),
+    el('td', { className: 'tstot' }, duration(sum(r.list))),
+    el('td', {}, editable && !r.list.length ? button('×', () => { ts.rows = ts.rows.filter(x => key(x) !== key(r)); return render(); }, 'link') : null)));
+
+  // The "new row" form: project, description and tag, so new time has everything an entry needs.
+  let adder = null;
+  if (editable && ts.adding) {
+    const f = ts.adding;
+    adder = el('tr', { className: 'tsadd' }, el('td', { colSpan: 10 }, enterKey(el('div', { className: 'bar' }, fields(f),
+      button('Add row', () => {
+        if (!f.project_id || !f.description.trim() || !f.tag_ids.length) throw new Error('Choose a project, a description and at least one tag for the row.');
+        ts.rows.push({ project_id: +f.project_id, description: f.description.trim(), tag_ids: f.tag_ids, billable: f.billable, task_id: f.task_id, requester: f.requester, area: f.area });
+        ts.adding = null;
+        return render();
+      }, 'primary'), button('Cancel', () => { ts.adding = null; return render(); }, 'link')))));
+  }
+  const totals = el('tr', { className: 'tstotals' }, el('td', {}, 'Total:'), days.map(d => el('td', { className: 'tsd' }, dayTotal(d) ? duration(dayTotal(d)) : '00:00:00')),
+    el('td', { className: 'tstot' }, duration(sum(entries))), el('td', {}));
+
+  const go = n => () => { ts.week = addDays(ts.week, 7 * n); ts.rows = []; ts.adding = null; return render(); };
+  const nice = d => new Date(d + 'T12:00').toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
+  const top = el('div', { className: 'bar reporttop' },
+    status !== 'open' ? el('span', { className: 'pill' + (status === 'rejected' ? ' over' : status === 'submitted' ? ' hot' : '') }, status) : null,
+    el('span', { className: 'spacer' }),
+    data.users.length > 1 ? select(data.users.map(u => [u.id, u.id == data.me.id ? `${u.name} (me)` : u.name]), ts.user,
+      v => { ts.user = v || String(data.me.id); ts.rows = []; ts.adding = null; return render(); }) : null,
+    el('div', { className: 'range' },
+      el('label', { className: 'datebox' }, el('span', { className: 'cal' }), days.includes(today) ? 'This week' : `${nice(days[0])} - ${nice(days[6])}`,
+        el('input', { type: 'date', value: ts.week, onclick: e => { try { e.target.showPicker(); } catch { /* older browser */ } },
+          onchange: guard(e => { if (e.target.value) { ts.week = weekOf(e.target.value); ts.rows = []; } return render(); }) })),
+      button('‹', go(-1), 'stepper'), button('›', go(1), 'stepper')));
+  const act = action => async () => { await api('POST', 'weeks', { week: ts.week, action }); await refresh(); };
+  const foot = el('div', { className: 'bar tsfoot' },
+    editable ? button('+ Add new row', () => { ts.adding = { ...blank() }; return render(); }) : null,
+    editable ? button('Copy last week’s rows', async () => {
+      const last = (await api('GET', `entries?from=${addDays(ts.week, -7)}&to=${addDays(ts.week, -1)}&user=${ts.user}`)).filter(e => e.end !== null);
+      for (const e of last) if (!ts.rows.some(r => key(r) === key(e))) ts.rows.push({ project_id: e.project_id, description: e.description, tag_ids: e.tag_ids || [], billable: e.billable, task_id: e.task_id, requester: e.requester, area: e.area });
+      if (!last.length) say('Nothing was logged last week.');
+      return render();
+    }) : null,
+    el('span', { className: 'spacer' }),
+    mine && (status === 'open' || status === 'rejected') ? button('Submit for approval', act('submit'), 'apply hot') : null,
+    mine && status === 'submitted' ? button('Withdraw', act('withdraw'), 'link') : null);
+  return [top, el('div', { className: 'card' }, el('div', { className: 'scroll' }, el('table', { className: 'timesheet' }, head, lines, adder, totals))), foot,
+    editable ? el('div', { className: 'note' }, 'Type a total in a box (1:30, 1.5 or 90m). More time adds an entry for the difference; less time shortens that day’s latest entries.') : null,
+    !editable && mine ? el('div', { className: 'note' }, `This week is ${status}, so it cannot be changed.`) : null];
+}
+
+const span12 = e => e.end ?`${clock12(new Date(e.start * 1000))} - ${clock12(new Date(e.end * 1000))}` : 'running';
 
 // third item: who sees the menu link (the server enforces access on its own)
-const screens = { tracker: ['Time tracker', tracker], calendar: ['Calendar', calendar], dashboard: ['Dashboard', dashboard], reports: ['Reports', reports],
+const screens = { tracker: ['Time tracker', tracker], calendar: ['Calendar', calendar], timesheet: ['Timesheet', timesheet], dashboard: ['Dashboard', dashboard], reports: ['Reports', reports],
   approvals: ['Approvals', approvals, () => isAdmin() || data.team.length], projects: ['Projects', projects],
   team: ['Team', team, isAdmin], clients: ['Clients', clientsScreen, isAdmin], tags: ['Tags', tagsScreen, isAdmin], importer: ['Import', importer, isAdmin],
   clockify: ['Clockify', clockifyScreen, () => isAdmin() && data.clockify !== undefined],
@@ -1118,6 +1246,7 @@ const SECTION = { dashboard: 'Analyze', reports: 'Analyze', approvals: 'Manage',
 const svg = body => `<svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round">${body}</svg>`;
 const ICONS = {
   tracker: svg('<circle cx="8" cy="8" r="6.2"/><path d="M8 4.5V8l2.5 1.5"/>'),
+  timesheet: svg('<rect x="2" y="2.5" width="12" height="11" rx="1"/><path d="M2 6h12M2 9.5h12M6 6v7.5M10 6v7.5"/>'),
   calendar: svg('<rect x="2" y="3" width="12" height="11" rx="1"/><path d="M2 6.5h12M5 1.8v2.4M11 1.8v2.4M5 9h1M7.5 9h1M10 9h1M5 11.5h1M7.5 11.5h1"/>'),
   dashboard: svg('<rect x="2" y="2" width="5" height="6"/><rect x="9" y="2" width="5" height="3.5"/><rect x="2" y="10" width="5" height="4"/><rect x="9" y="7.5" width="5" height="6.5"/>'),
   reports: svg('<path d="M2 14h12"/><rect x="3" y="8" width="2" height="5"/><rect x="7" y="4" width="2" height="9"/><rect x="11" y="10" width="2" height="3"/>'),
@@ -1154,7 +1283,7 @@ async function render() {
     const icon = el('span', { className: 'navicon' });
     icon.innerHTML = ICONS[key] || ''; // fixed drawings from this file, never typed text
     items.push(el('button', { type: 'button', className: key === view ? 'on' : '', title: s[0],
-      onclick: guard(() => { view = key; editing = null; projectForm = null; notifyForm = null; pending = null; cal.form = null; listView.q = ''; return render(); }) },
+      onclick: guard(() => { view = key; editing = null; projectForm = null; notifyForm = null; pending = null; cal.form = null; listView.q = ''; ts.adding = null; return render(); }) },
       icon, el('span', {}, s[0]), key === 'approvals' && waitingWeeks ? el('span', { className: 'navdot', title: `${waitingWeeks} waiting` }) : null));
   }
   if (Object.entries(screens).some(([key, s]) => extra(key) && (!s[2] || s[2]()))) {

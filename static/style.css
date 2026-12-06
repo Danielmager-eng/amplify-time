@@ -298,3 +298,19 @@ button.apply.hot{background:#03a9f4;box-shadow:none}
 .addbox input{width:220px}
 .lact{width:180px;justify-content:flex-end;padding-right:12px;gap:4px;border-left:1px dotted #c6d2d9}
 .elist .erow .ewhat{font-size:13px;color:#333}
+/* Timesheet */
+table.timesheet{font-size:12px}
+.timesheet th{background:#e4eaee;color:#666;font-size:11px;text-transform:none;font-weight:400;padding:8px 10px}
+.timesheet th.tsday{text-align:center;width:92px}
+.timesheet th.today{color:#03a9f4}
+.timesheet td{padding:8px 10px;border-top:1px solid #e4eaee}
+.timesheet tr:hover td{background:#fafcfd}
+.tsname{line-height:1.5}
+.tsd{text-align:center}
+.tscell{width:80px;height:30px;text-align:center;font-size:12px;padding:0 4px;font-variant-numeric:tabular-nums}
+.tscell.locked{background:#f6f9fb}
+.tsval{font-variant-numeric:tabular-nums}
+.tstot{text-align:center;font-weight:500;font-variant-numeric:tabular-nums}
+.tstotals td{background:#e4eaee;color:#666;font-variant-numeric:tabular-nums}
+.tsadd td{background:#fafcfd}
+.tsfoot{padding:12px 0}
