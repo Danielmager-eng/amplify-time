@@ -314,3 +314,7 @@ table.timesheet{font-size:12px}
 .tstotals td{background:#e4eaee;color:#666;font-variant-numeric:tabular-nums}
 .tsadd td{background:#fafcfd}
 .tsfoot{padding:12px 0}
+#update{position:fixed;bottom:16px;right:16px;z-index:5;display:flex;align-items:center;gap:12px;background:#263238;color:#fff;
+  padding:10px 14px;border-radius:4px;box-shadow:0 4px 14px rgba(0,0,0,.25);font-size:13px}
+#update button{background:#03a9f4;border:0;color:#fff;height:30px}
+@media print{#update{display:none}}

@@ -1412,3 +1412,20 @@ guard(async () => {
   restoreView();
   await render();
 })();
+
+// When a new version goes live while this tab is open, offer a reload (checked every few minutes and when the tab
+// comes back into view). Only in the hosted build, where file names carry a version.
+const loadedVersion = /app\.js\?v=([a-f0-9]+)/.exec(document.querySelector('script[src*="app.js"]')?.getAttribute('src') || '')?.[1];
+async function checkVersion() {
+  if (!loadedVersion || $('update')) return;
+  try {
+    const page = await (await fetch('/', { cache: 'no-store' })).text();
+    const live = /app\.js\?v=([a-f0-9]+)/.exec(page)?.[1];
+    if (live && live !== loadedVersion) {
+      document.body.append(el('div', { id: 'update' }, 'A new version of Amplify Time is ready.',
+        el('button', { type: 'button', textContent: 'Reload', onclick: () => location.reload() })));
+    }
+  } catch { /* offline: try again later */ }
+}
+setInterval(checkVersion, 5 * 60 * 1000);
+document.addEventListener('visibilitychange', () => { if (!document.hidden) checkVersion(); });
