@@ -20,7 +20,7 @@ function el(tag, props = {}, ...kids) {
     else if (k in node) node[k] = v;
     else node.setAttribute(k, v);
   }
-  node.append(...kids.flat().filter(k => k !== null && k !== undefined && k !== false));
+  node.append(...kids.flat(Infinity).filter(k => k !== null && k !== undefined && k !== false));
   return node;
 }
 const button = (text, onclick, cls = '') => el('button', { type: 'button', textContent: text, onclick: guard(onclick), className: cls });
@@ -153,8 +153,51 @@ function timeInputs(form) {
     input(form.to, v => form.to = v, { type: 'time' })];
 }
 
+// ---------- Time off on the Calendar, Timesheet and My week ----------
+// A person's days off (and company holidays) on one day.
+const offOn = (userId, day) => (data.time_off || []).filter(t => t.day === day && (t.user_id === null || t.user_id == userId));
+const offText = t => (t.kind === 'holiday' ? (t.note || 'Holiday') : OFF_KINDS.find(k => k[0] === t.kind)?.[1] || 'Time off') + (t.hours ? ` (${t.hours}h)` : '');
+const offChip = list => list.length ? el('span', { className: 'offchip ' + list[0].kind, title: list.map(t => offText(t) + (t.note && t.kind !== 'holiday' ? `: ${t.note}` : '')).join('\n') }, offText(list[0])) : null;
+
+// "My week" at the top of the Time tracker: this week's tracked hours against available hours and the person's plan,
+// and any time off coming up. Folds away; the choice is remembered on this computer.
+async function myWeek() {
+  const today = iso(new Date()), week = weekOf(today);
+  const r = await api('GET', `plans?week=${week}&mine=1`);
+  const u = data.utilization || { hours: 40, weekly: {} };
+  const weekly = u.weekly[data.me.id] ?? u.hours;
+  const off = r.off[data.me.id] || 0, available = Math.max(0, weekly - off);
+  const trackedOf = id => (r.actual.find(a => a.project_id === id)?.seconds || 0) / 3600;
+  const tracked = r.actual.reduce((n, a) => n + a.seconds, 0) / 3600;
+  const planned = r.plans.reduce((n, p) => n + p.hours, 0);
+  const h = n => `${(Math.round(n * 10) / 10).toFixed(1)}h`;
+  const bar = (done, of) => el('div', { className: 'umeter' }, el('div', { className: 'ufill' + (done <= of * 1.05 ? ' good' : ' over'), style: `width:${of ? Math.min(100, done / of * 100) : 0}%` }));
+  // upcoming time off: the next 30 days, one line per range added together
+  const soon = [...Map.groupBy((data.time_off || []).filter(t => (t.user_id === null || t.user_id === data.me.id) && t.day >= today && t.day <= addDays(today, 30)), t => t.batch ?? t.id).values()];
+  const open = localStorage.getItem('myweek') !== 'closed';
+  const plans = r.plans.map(p => {
+    const pr = data.projects.find(x => x.id === p.project_id);
+    return el('div', { className: 'mwrow' }, el('span', { className: 'mwname' }, dot(pr?.color), pr?.name || '(hidden project)', pr ? el('span', { className: 'muted small' }, pr.client) : null),
+      bar(trackedOf(p.project_id), p.hours), el('span', { className: 'time small' }, `${h(trackedOf(p.project_id))} of ${h(p.hours)}`));
+  });
+  const unplanned = tracked - r.plans.reduce((n, p) => n + trackedOf(p.project_id), 0);
+  return el('details', { className: 'card myweek', open, ontoggle: e => localStorage.setItem('myweek', e.target.open ? 'open' : 'closed') },
+    el('summary', {}, el('strong', {}, 'My week'),
+      el('span', { className: 'muted' }, `${h(tracked)} tracked of ${h(available)} available${off ? ` (${h(off)} off)` : ''}${planned ? `  ·  ${h(planned)} planned` : ''}`),
+      el('span', { className: 'spacer' }), bar(tracked, available)),
+    el('div', { className: 'mwbody' },
+      plans.length ? [el('div', { className: 'mwhead muted small' }, 'Your plan this week'), plans,
+        unplanned > 0.05 ? el('div', { className: 'mwrow muted small' }, el('span', { className: 'mwname' }, 'Other projects'), el('span'), el('span', { className: 'time' }, h(unplanned))) : null]
+        : el('div', { className: 'muted small' }, 'No hours planned for you this week.'),
+      soon.length ? [el('div', { className: 'mwhead muted small' }, 'Time off coming up'),
+        soon.map(days => el('div', { className: 'mwrow' }, el('span', { className: 'mwname' }, offChip(days),
+          el('span', {}, days.length === 1 ? dayLabel(days[0].day) : `${dayLabel(days[0].day)} to ${dayLabel(days.at(-1).day)}`)),
+          el('span'), el('span', { className: 'muted small' }, days[0].user_id === null ? 'Company holiday' : `${days.length} workday${days.length === 1 ? '' : 's'}`)))] : null));
+}
+
 async function tracker() {
   const from = addDays(iso(new Date()), -35);
+  const weekPanel = myWeek().catch(() => null); // fetched alongside the entries; never blocks the tracker
   const entries = await api('GET', `entries?from=${from}&user=${data.me.id}`);
   const running = entries.find(e => e.end === null);
   const out = [];
@@ -190,6 +233,7 @@ async function tracker() {
       }, 'primary'),
       button(manual ? 'Use timer' : 'Manual', () => { manual = !manual; return render(); }, 'link')))));
   }
+  out.push(await weekPanel);
 
   const weeks = Map.groupBy(entries.filter(e => e.end !== null), e => weekOf(e.day));
   for (const week of [...weeks.keys()].sort().reverse()) {
@@ -1174,12 +1218,12 @@ function timeOffTab() {
       el('label', { className: 'grow' }, 'Note', input(toDraft.note, v => { toDraft.note = v; }, { placeholder: 'Optional' })),
       button('Add time off', add, 'primary')),
     el('div', { className: 'muted small' }, 'Weekends are skipped. A full day is that person’s weekly hours / 5.'));
-  const list = el('div', { className: 'card tlist' },
+  const list = el('div', { className: 'card tlist offlist' },
     el('div', { className: 'trow thead' }, el('div', { className: 'acol', style: 'flex:1.4' }, 'Who'), el('div', { className: 'acol', style: 'flex:1.6' }, 'Days'),
       el('div', { className: 'acol' }, 'Type'), el('div', { className: 'acol' }, 'Hours a day'), el('div', { className: 'acol', style: 'flex:1.5' }, 'Note'), el('div', { className: 'acol aact' }, '')),
     batches.length ? batches.map(b => el('div', { className: 'trow' },
       el('div', { className: 'acol strong', style: 'flex:1.4' }, nameOf(b.first.user_id)),
-      el('div', { className: 'acol', style: 'flex:1.6' }, b.from === b.to ? dayLabel(b.from) : `${dayLabel(b.from)} - ${dayLabel(b.to)}`, el('span', { className: 'muted small' }, `  ${b.days.length} workday${b.days.length === 1 ? '' : 's'}`)),
+      el('div', { className: 'acol', style: 'flex:1.6' }, el('div', {}, b.from === b.to ? dayLabel(b.from) : `${dayLabel(b.from)} to ${dayLabel(b.to)}`), el('div', { className: 'muted small' }, `${b.days.length} workday${b.days.length === 1 ? '' : 's'}`)),
       el('div', { className: 'acol' }, el('span', { className: 'apill' + (b.first.kind === 'holiday' ? ' ok' : b.first.kind === 'sick' ? ' no' : ' wait') }, OFF_KINDS.find(k => k[0] === b.first.kind)?.[1] || b.first.kind)),
       el('div', { className: 'acol' }, b.first.hours ? `${b.first.hours}h` : 'Full day'),
       el('div', { className: 'acol muted', style: 'flex:1.5' }, b.first.note || ''),
@@ -1577,9 +1621,10 @@ async function calendar() {
   const head = el('div', { className: 'calhead' }, el('div', { className: 'calgutter' }),
     days.map(d => {
       const list = entries.filter(e => e.day === d);
-      return el('div', { className: 'calday' + (d === today ? ' today' : '') },
+      const off = offOn(cal.user, d);
+      return el('div', { className: 'calday' + (d === today ? ' today' : '') + (off.length ? ' offday' : '') },
         el('div', {}, new Date(d + 'T12:00').toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric' })),
-        el('div', { className: 'caltotal' }, duration(sum(list))));
+        el('div', { className: 'caltotal' }, duration(sum(list))), offChip(off));
     }));
   const hours = el('div', { className: 'calgutter' }, [...Array(24).keys()].map(h =>
     el('div', { className: 'calhour', style: `height:${HOUR}px` }, h ? clock12(new Date(2000, 0, 1, h)).replace(':00', ':00') : '')));
@@ -1597,7 +1642,7 @@ async function calendar() {
       return { e, lane, end };
     });
     const width = 100 / Math.max(1, lanes.length);
-    return el('div', { className: 'calcol' + (d === today ? ' today' : ''), style: `height:${24 * HOUR}px`, onclick: guard(ev => ev.target.classList.contains('calcol') ? add(d, ev) : null) },
+    return el('div', { className: 'calcol' + (d === today ? ' today' : '') + (offOn(cal.user, d).some(t => !t.hours) ? ' offday' : ''), style: `height:${24 * HOUR}px`, onclick: guard(ev => ev.target.classList.contains('calcol') ? add(d, ev) : null) },
       placed.map(({ e, lane, end }) => {
         const from = Math.max(e.start, dayStart), to = Math.min(end, dayStart + 86400);
         const h = Math.max(18, (to - from) / 3600 * HOUR);
@@ -1695,9 +1740,10 @@ async function timesheet() {
       onkeydown: ev => { if (ev.key === 'Enter') ev.target.blur(); } });
   };
   const dayTotal = d => sum(entries.filter(e => e.day === d));
-  const head = el('tr', {}, el('th', {}, 'Projects'), days.map(d => el('th', { className: 'tsday' + (d === today ? ' today' : '') },
-    new Date(d + 'T12:00').toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric' }))), el('th', { className: 'tsday' }, 'Total'), el('th', {}));
-  const lines = all.map(r => el('tr', {}, el('td', {}, proj(r)), days.map(d => el('td', { className: 'tsd' }, box(r, d))),
+  const offDay = d => offOn(ts.user, d).some(t => !t.hours) ? ' offday' : '';
+  const head = el('tr', {}, el('th', {}, 'Projects'), days.map(d => el('th', { className: 'tsday' + (d === today ? ' today' : '') + offDay(d) },
+    new Date(d + 'T12:00').toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric' }), offChip(offOn(ts.user, d)))), el('th', { className: 'tsday' }, 'Total'), el('th', {}));
+  const lines = all.map(r => el('tr', {}, el('td', {}, proj(r)), days.map(d => el('td', { className: 'tsd' + offDay(d) }, box(r, d))),
     el('td', { className: 'tstot' }, duration(sum(r.list))),
     el('td', {}, editable && !r.list.length ? button('×', () => { ts.rows = ts.rows.filter(x => key(x) !== key(r)); return render(); }, 'link') : null)));
 
@@ -1713,7 +1759,7 @@ async function timesheet() {
         return render();
       }, 'primary'), button('Cancel', () => { ts.adding = null; return render(); }, 'link')))));
   }
-  const totals = el('tr', { className: 'tstotals' }, el('td', {}, 'Total:'), days.map(d => el('td', { className: 'tsd' }, dayTotal(d) ? duration(dayTotal(d)) : '00:00:00')),
+  const totals = el('tr', { className: 'tstotals' }, el('td', {}, 'Total:'), days.map(d => el('td', { className: 'tsd' + offDay(d) }, dayTotal(d) ? duration(dayTotal(d)) : '00:00:00')),
     el('td', { className: 'tstot' }, duration(sum(entries))), el('td', {}));
 
   const go = n => () => { ts.week = addDays(ts.week, 7 * n); ts.rows = []; ts.adding = null; return render(); };
@@ -1953,7 +1999,7 @@ async function scheduleCard(client) {
 }
 
 // ---------- Planning: planned hours per person and project for a week, against available and tracked hours ----------
-const plan = { week: '', person: '', adding: {} };
+const plan = { week: '', person: '', adding: {}, cols: [], mode: localStorage.getItem('planmode') || 'grid' };
 async function planningScreen() {
   const today = iso(new Date());
   plan.week ||= weekOf(today);
@@ -1966,43 +2012,84 @@ async function planningScreen() {
     await api('PUT', 'plans', { week: plan.week, user_id: userId, project_id: projectId, hours: v });
     return render();
   };
-  const go = n => () => { plan.week = addDays(plan.week, 7 * n); plan.adding = {}; return render(); };
-  let teamPlanned = 0, teamAvailable = 0, teamTracked = 0;
-  const blocks = people.map(p => {
+  const go = n => () => { plan.week = addDays(plan.week, 7 * n); plan.adding = {}; plan.cols = []; return render(); };
+  const plannedOf = (uid, pid) => r.plans.find(x => x.user_id === uid && x.project_id === pid)?.hours || 0;
+  const trackedOf = (uid, pid) => (r.actual.find(x => x.user_id === uid && x.project_id === pid)?.seconds || 0) / 3600;
+  // each person's week in numbers, shared by both views
+  const stats = people.map(p => {
     const weekly = u.weekly[p.id] ?? u.hours;
     const available = Math.max(0, weekly - (r.off[p.id] || 0));
     const mine = r.plans.filter(x => x.user_id === p.id), done = r.actual.filter(x => x.user_id === p.id);
-    const ids = [...new Set([...mine.map(x => x.project_id), ...done.map(x => x.project_id), ...(plan.adding[p.id] || [])])];
     const planned = mine.reduce((n, x) => n + x.hours, 0), tracked = done.reduce((n, x) => n + x.seconds, 0) / 3600;
-    if (weekly) { teamPlanned += planned; teamAvailable += available; teamTracked += tracked; }
     const [label, cls] = !weekly ? ['Not counted', 'pill off'] : !available && !planned ? ['Off this week', 'pill off'] : planned > available + 0.5 ? ['Overbooked', 'pill over']
       : planned < available * 0.8 ? ['Has room', 'pill room'] : ['Fully planned', 'pill'];
-    const rows = ids.map(id => {
-      const pl = mine.find(x => x.project_id === id)?.hours || 0, tr = (done.find(x => x.project_id === id)?.seconds || 0) / 3600;
-      const pr = projectOf(id);
-      return el('div', { className: 'trow' },
-        el('div', { className: 'acol', style: 'flex:2' }, dot(pr?.color), pr ? `${pr.name}` : '(hidden project)', pr ? el('span', { className: 'muted small', style: 'margin-left:6px' }, pr.client) : null),
-        el('div', { className: 'acol' }, el('input', { type: 'number', min: 0, max: 168, step: 0.5, value: pl || '', placeholder: '0', style: 'width:80px',
-          onchange: guard(e => save(p.id, id)(e.target.value)) })),
-        el('div', { className: 'acol time' }, h(tr)),
-        el('div', { className: 'acol time ' + (pl && tr > pl * 1.1 ? 'overtext' : '') }, pl ? `${tr - pl >= 0 ? '+' : ''}${(tr - pl).toFixed(1)}h` : '-'));
-    });
-    const choices = data.projects.filter(x => x.active && !ids.includes(x.id)).map(x => [x.id, `${x.client}: ${x.name}`]);
-    return el('div', { className: 'card tlist planblock' },
-      el('div', { className: 'tbarhead planhead' }, el('strong', {}, p.name),
-        el('span', { className: 'muted small' }, `${h(planned)} planned of ${h(available)} available${r.off[p.id] ? ` (${h(r.off[p.id])} off)` : ''}  ·  ${h(tracked)} tracked`),
-        el('span', { className: 'spacer' }), el('span', { className: cls }, label)),
-      el('div', { className: 'trow thead' }, el('div', { className: 'acol', style: 'flex:2' }, 'Project'), el('div', { className: 'acol' }, 'Planned'),
-        el('div', { className: 'acol' }, 'Tracked'), el('div', { className: 'acol' }, 'Difference')),
-      rows.length ? rows : el('div', { className: 'note' }, 'Nothing planned or tracked this week.'),
-      el('div', { className: 'planadd' }, select(choices, '', v => { if (v) { (plan.adding[p.id] ||= []).push(Number(v)); } return render(); }, '+ Add a project')));
+    return { p, weekly, available, off: r.off[p.id] || 0, mine, done, planned, tracked, label, cls };
   });
-  const meter = el('div', { className: 'umeter big' }, el('div', { className: 'ufill' + (teamPlanned <= teamAvailable ? ' good' : ''), style: `width:${Math.min(100, teamAvailable ? teamPlanned / teamAvailable * 100 / 1.2 : 0)}%` }),
-    el('div', { className: 'utarget', style: `left:${100 / 1.2}%`, title: 'Fully planned' }));
+  const counted = stats.filter(x => x.weekly);
+  const teamPlanned = counted.reduce((n, x) => n + x.planned, 0), teamAvailable = counted.reduce((n, x) => n + x.available, 0), teamTracked = counted.reduce((n, x) => n + x.tracked, 0);
+  const hoursBox = (uid, pid, width = 70) => el('input', { type: 'number', min: 0, max: 168, step: 0.5, value: plannedOf(uid, pid) || '', placeholder: '-', style: `width:${width}px`,
+    title: 'Planned hours', onchange: guard(e => save(uid, pid)(e.target.value)), onkeydown: e => { if (e.key === 'Enter') e.target.blur(); } });
+  const projectLabel = pr => pr ? [dot(pr.color), el('span', {}, pr.name), el('span', { className: 'muted small' }, pr.client)] : '(hidden project)';
+
+  let body;
+  if (plan.mode === 'grid') {
+    // people down the side, projects across the top: the whole week on one screen
+    const shown = new Set(people.map(p => p.id));
+    const cols = [...new Set([...r.plans.filter(x => shown.has(x.user_id)).map(x => x.project_id), ...r.actual.filter(x => shown.has(x.user_id)).map(x => x.project_id), ...plan.cols])]
+      .sort((a, b) => `${projectOf(a)?.client}${projectOf(a)?.name}`.localeCompare(`${projectOf(b)?.client}${projectOf(b)?.name}`));
+    const choices = data.projects.filter(x => x.active && !cols.includes(x.id)).map(x => [x.id, `${x.client}: ${x.name}`]);
+    const cell = (uid, pid) => {
+      const pl = plannedOf(uid, pid), tr = trackedOf(uid, pid);
+      return el('td', { className: 'pgcell' }, hoursBox(uid, pid), tr ? el('div', { className: 'small ' + (pl && tr > pl * 1.1 ? 'overtext' : 'muted'), title: 'Tracked so far' }, `${h(tr)} done`) : null);
+    };
+    body = el('div', { className: 'card' }, el('div', { className: 'scroll' }, el('table', { className: 'plangrid' },
+      el('tr', {}, el('th', { className: 'pgperson' }, 'Person'),
+        cols.map(pid => el('th', { className: 'pgproj', title: projectOf(pid) ? `${projectOf(pid).client}: ${projectOf(pid).name}` : '' }, projectLabel(projectOf(pid)))),
+        el('th', { className: 'pgnum' }, 'Planned'), el('th', { className: 'pgnum' }, 'Available'), el('th', { className: 'pgnum' }, 'Tracked'), el('th', {}, '')),
+      stats.map(x => el('tr', {},
+        el('td', { className: 'pgperson' }, el('strong', {}, x.p.name), x.off ? el('div', { className: 'muted small' }, `${h(x.off)} off`) : null),
+        cols.map(pid => cell(x.p.id, pid)),
+        el('td', { className: 'pgnum strong' + (x.cls.includes('over') ? ' overtext' : '') }, h(x.planned)), el('td', { className: 'pgnum' }, x.weekly ? h(x.available) : '-'),
+        el('td', { className: 'pgnum' }, h(x.tracked)), el('td', {}, el('span', { className: x.cls }, x.label)))),
+      el('tr', { className: 'pgtotal' }, el('td', { className: 'pgperson' }, 'Total'),
+        cols.map(pid => {
+          const pl = stats.reduce((n, x) => n + plannedOf(x.p.id, pid), 0), tr = stats.reduce((n, x) => n + trackedOf(x.p.id, pid), 0);
+          return el('td', { className: 'pgcell' }, el('div', {}, h(pl)), el('div', { className: 'muted small' }, `${h(tr)} done`));
+        }),
+        el('td', { className: 'pgnum' }, h(stats.reduce((n, x) => n + x.planned, 0))), el('td', { className: 'pgnum' }, h(teamAvailable)), el('td', { className: 'pgnum' }, h(stats.reduce((n, x) => n + x.tracked, 0))), el('td')))),
+      el('div', { className: 'planadd' }, select(choices, '', v => { if (v) plan.cols.push(Number(v)); return render(); }, '+ Add a project column')));
+  } else {
+    body = stats.map(x => {
+      const p = x.p;
+      const ids = [...new Set([...x.mine.map(y => y.project_id), ...x.done.map(y => y.project_id), ...(plan.adding[p.id] || [])])];
+      const rows = ids.map(id => {
+        const pl = plannedOf(p.id, id), tr = trackedOf(p.id, id);
+        return el('div', { className: 'trow' },
+          el('div', { className: 'acol pgname', style: 'flex:2' }, projectLabel(projectOf(id))),
+          el('div', { className: 'acol' }, hoursBox(p.id, id, 80)),
+          el('div', { className: 'acol time' }, h(tr)),
+          el('div', { className: 'acol time ' + (pl && tr > pl * 1.1 ? 'overtext' : '') }, pl ? `${tr - pl >= 0 ? '+' : ''}${(tr - pl).toFixed(1)}h` : '-'));
+      });
+      const choices = data.projects.filter(y => y.active && !ids.includes(y.id)).map(y => [y.id, `${y.client}: ${y.name}`]);
+      return el('div', { className: 'card tlist planblock' },
+        el('div', { className: 'tbarhead planhead' }, el('strong', {}, p.name),
+          el('span', { className: 'muted small' }, `${h(x.planned)} planned of ${h(x.available)} available${x.off ? ` (${h(x.off)} off)` : ''}  ·  ${h(x.tracked)} tracked`),
+          el('span', { className: 'spacer' }), el('span', { className: x.cls }, x.label)),
+        el('div', { className: 'trow thead' }, el('div', { className: 'acol', style: 'flex:2' }, 'Project'), el('div', { className: 'acol' }, 'Planned'),
+          el('div', { className: 'acol' }, 'Tracked'), el('div', { className: 'acol' }, 'Difference')),
+        rows.length ? rows : el('div', { className: 'note' }, 'Nothing planned or tracked this week.'),
+        el('div', { className: 'planadd' }, select(choices, '', v => { if (v) { (plan.adding[p.id] ||= []).push(Number(v)); } return render(); }, '+ Add a project')));
+    });
+  }
+  // the meter runs to 120% so overbooking shows; the dark line marks 100% of available hours
+  const meter = el('div', { className: 'umeter big' }, el('div', { className: 'ufill' + (teamPlanned <= teamAvailable ? ' good' : ' over'), style: `width:${Math.min(100, teamAvailable ? teamPlanned / teamAvailable * 100 / 1.2 : 0)}%` }),
+    el('div', { className: 'utarget', style: `left:${100 / 1.2}%`, title: '100% of available hours' }));
+  const setMode = m => () => { plan.mode = m; localStorage.setItem('planmode', m); return render(); };
   return [el('div', { className: 'bar reporttop' },
+      el('div', { className: 'tabs' }, button('Grid', setMode('grid'), plan.mode === 'grid' ? 'on' : ''), button('By person', setMode('people'), plan.mode !== 'grid' ? 'on' : '')),
       el('span', { className: 'datebox' }, el('span', { className: 'cal' }), weekSpan(plan.week)),
       button('‹', go(-1), 'stepper'), button('›', go(1), 'stepper'),
-      plan.week !== weekOf(today) ? button('This week', () => { plan.week = weekOf(today); return render(); }, 'link') : null,
+      plan.week !== weekOf(today) ? button('This week', () => { plan.week = weekOf(today); plan.cols = []; return render(); }, 'link') : null,
       select(data.users.filter(p => p.active && (isAdmin() || data.team.includes(p.id))).map(p => [p.id, p.name]), plan.person, v => { plan.person = v; return render(); }, 'Everyone'),
       el('span', { className: 'spacer' }),
       button('Copy last week’s plan', async () => {
@@ -2013,9 +2100,11 @@ async function planningScreen() {
     card(el('div', { className: 'utop' },
       el('div', { className: 'ubig' }, el('small', {}, 'Team planned'), el('b', {}, teamAvailable ? `${Math.round(teamPlanned / teamAvailable * 100)}%` : '-'),
         el('span', { className: 'muted small' }, 'of available hours')),
-      el('div', { className: 'umid' }, meter, el('div', { className: 'muted small' }, `${h(teamPlanned)} planned  ·  ${h(teamAvailable)} available after time off  ·  ${h(teamTracked)} tracked`)))),
-    ...blocks,
-    el('div', { className: 'note' }, 'Type the hours each person should spend on each project this week. Available = their weekly hours (set on the Dashboard) less time off (Team > Time off). Overbooked: more planned than available. Has room: under 80% planned. Difference: tracked minus planned.')];
+      el('div', { className: 'umid' }, meter,
+        el('div', { className: 'ulegend muted small' }, el('span', { className: 'lgfill' }), 'Planned', el('span', { className: 'lgline' }), '100% of available hours'),
+        el('div', { className: 'muted small' }, `${h(teamPlanned)} planned  ·  ${h(teamAvailable)} available after time off  ·  ${h(teamTracked)} tracked`)))),
+    ...[].concat(body),
+    el('div', { className: 'note' }, 'Type the hours each person should spend on each project this week; a blank box means none. Available = their weekly hours (set on the Dashboard) less time off (Team > Time off). Overbooked: more planned than available. Has room: under 80% planned.')];
 }
 
 const span12 = e => e.end ?`${clock12(new Date(e.start * 1000))} - ${clock12(new Date(e.end * 1000))}` : 'running';

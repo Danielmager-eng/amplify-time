@@ -941,9 +941,11 @@ async function api(db: Db, user: any, method: string, parts: string[], q: any, b
     return {};
   }
   // Planning: planned hours per person, project and week, against tracked time. Admins plan anyone, team managers their people.
+  // Everyone may read their own plan (the "My week" panel); ?mine=1 asks for only that.
   if (route === "GET plans") {
-    if (!isAdmin(user) && !(await teamOf(db, user)).size) throw new Fail(403, "Only admins and team managers plan time.");
-    return planning.weekPlan(db, user, await teamOf(db, user), isAdmin(user), q.week);
+    const team = await teamOf(db, user);
+    if (q.mine || (!isAdmin(user) && !team.size)) return planning.weekPlan(db, user, new Set(), false, q.week);
+    return planning.weekPlan(db, user, team, isAdmin(user), q.week);
   }
   if (route === "PUT plans") {
     if (!isAdmin(user) && !(await teamOf(db, user)).has(Number(body.user_id))) throw new Fail(403, "You can plan only your own people's time.");

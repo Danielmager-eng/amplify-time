@@ -511,3 +511,73 @@ button.outline.small{height:26px;font-size:11px;text-transform:none;border-color
 .planadd select{width:auto;min-width:220px}
 .overtext{color:#c62828;font-weight:600}
 a.button.outline{display:inline-flex;align-items:center;background:#fff;border:1px solid #03a9f4;color:#03a9f4;text-transform:uppercase;font-size:12px;padding:0 14px;height:34px;border-radius:2px;text-decoration:none;margin-left:8px}
+/* Time off form: everything on one line on a normal screen */
+.offform{text-align:left}
+.offrow label{align-items:flex-start}
+.offrow label.grow{min-width:200px}
+.offrow label.grow input{width:100%;box-sizing:border-box}
+.offrow input[type=date]{width:145px}
+.offlist .trow>div{display:block}
+/* Time off shown on the Calendar, Timesheet and My week */
+.offchip{display:inline-block;margin-top:3px;padding:1px 7px;border-radius:9px;font-size:11px;font-weight:500;background:#FFF8E1;color:#8D6E00;white-space:nowrap;max-width:100%;overflow:hidden;text-overflow:ellipsis}
+.offchip.holiday{background:#E0F7FA;color:#00838F}
+.offchip.sick{background:#FCE4EC;color:#AD1457}
+.calcol.offday{background:repeating-linear-gradient(135deg,#fafbfc 0 8px,#f1f4f6 8px 16px)}
+th.offday,td.offday{background:repeating-linear-gradient(135deg,#f4f6f8 0 6px,#e9eef1 6px 12px)}
+.tsday .offchip{display:block;margin:3px auto 0;width:fit-content}
+/* My week panel */
+.myweek>summary{display:flex;align-items:center;gap:12px;padding:10px 16px;cursor:pointer;list-style:none;flex-wrap:wrap}
+.myweek>summary::-webkit-details-marker{display:none}
+.myweek>summary::before{content:"\25B8";color:#546E7A;font-size:14px;width:10px}
+.myweek[open]>summary::before{content:"\25BE"}
+.myweek[open]>summary{border-bottom:1px solid #e4eaee}
+.mwbody{padding:8px 16px 12px;display:flex;flex-direction:column;gap:6px}
+.mwhead{text-transform:uppercase;letter-spacing:.4px;font-size:10px;margin-top:6px}
+.mwrow{display:grid;grid-template-columns:minmax(0,1fr) 140px 110px;align-items:center;gap:12px}
+.mwname{display:flex;align-items:center;gap:6px;min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.mwrow .time{text-align:right}
+.ufill.over{background:#e57373}
+/* Planning grid */
+.plangrid{border-collapse:separate;border-spacing:0;width:100%}
+.plangrid th,.plangrid td{padding:8px 10px;border-bottom:1px solid #eef1f3;vertical-align:top}
+.plangrid th{font-size:11px;color:#546E7A;text-align:left;white-space:nowrap}
+.plangrid .pgproj{min-width:110px;max-width:160px;white-space:normal;font-weight:500}
+.plangrid .pgproj span{display:inline}
+.plangrid .pgproj .muted{display:block;font-weight:400}
+.plangrid .pgperson{position:sticky;left:0;background:#fff;z-index:1;min-width:130px;border-right:1px solid #eef1f3}
+.plangrid .pgcell input{padding:4px 6px;height:30px}
+.plangrid .pgnum{text-align:right;white-space:nowrap}
+.plangrid .pgtotal td{background:#fafbfc;font-weight:500;border-bottom:0}
+.plangrid .pgtotal .pgperson{background:#fafbfc}
+.pgname{display:flex;align-items:center;gap:6px}
+.ulegend{display:flex;align-items:center;gap:6px}
+.ulegend .lgfill{width:14px;height:8px;border-radius:4px;background:#7cb342}
+.ulegend .lgline{width:2px;height:12px;background:#2A2E35;margin-left:10px}
+/* Phones */
+@media(max-width:799px){
+  .bar{flex-wrap:wrap}
+  .bar input.grow{flex:1 1 100%}
+  .bar select{max-width:100%}
+  .reporttop{gap:6px}
+  .reporttop .spacer{display:none}
+  .mwrow{display:flex;flex-wrap:wrap;align-items:center;gap:4px 8px}
+  .mwrow .mwname{flex:1;white-space:normal;flex-wrap:wrap}
+  .mwrow .umeter{order:3;width:100%}
+  .mwrow>span:empty{display:none}
+  .mwrow .offchip{max-width:none}
+  .myweek>summary .umeter{width:100%}
+  .offrow{flex-direction:column;align-items:stretch}
+  .offrow label{align-items:stretch;text-align:left}
+  .offrow input,.offrow select{width:100%!important;box-sizing:border-box}
+  .offlist .trow>div{flex:1 1 45%!important;min-width:0;padding:2px 0}
+  .offlist .trow>.aact{flex-basis:100%!important;text-align:right}
+  .offlist .trow>div{display:block}
+  .ttabs{overflow-x:auto;scrollbar-width:none}
+  .ttabs button{white-space:nowrap;padding-left:12px;padding-right:12px}
+  .plangrid .pgperson{min-width:96px}
+  .plangrid .pgcell input{width:56px!important}
+  .planhead{flex-wrap:wrap}
+  .tsday .offchip{font-size:9px;padding:1px 4px}
+  .card{border-radius:4px}
+  table{font-size:12px}
+}

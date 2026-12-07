@@ -956,7 +956,6 @@ test("planning: admins and team managers plan their people's weeks, against trac
   const week = weekOf(localDay(Math.floor(Date.now() / 1000), 0));
   const lastWeek = new Date(Date.parse(`${week}T00:00:00Z`) - 7 * 86400e3).toISOString().slice(0, 10);
   await call(RUTH, "POST", "entries", entry());
-  assert.equal(await status(RUTH, "GET", `plans?week=${week}`), 403);
   assert.equal(await status(RUTH, "PUT", "plans", { week, user_id: ids[RUTH], project_id: project, hours: 10 }), 403);
   assert.equal(await status(AVI, "PUT", "plans", { week, user_id: ids[RUTH], project_id: project, hours: 200 }), 400);
   assert.equal(await status(AVI, "PUT", "plans", { week: lastWeek, user_id: ids[RUTH], project_id: project, hours: 12 }), 200);
@@ -967,6 +966,9 @@ test("planning: admins and team managers plan their people's weeks, against trac
   let [, r] = await call(AVI, "GET", `plans?week=${week}`);
   assert.deepEqual(r.plans.map((p) => [p.user_id, p.hours]).sort(), [[ids[RUTH], 10], [ids[JAMES], 6]].sort());
   assert.equal(r.actual.find((a) => a.user_id === ids[RUTH]).seconds, 1200); // tracked this week
+  // everyone reads their own plan (the My week panel), and only their own
+  assert.deepEqual((await call(RUTH, "GET", `plans?week=${week}`))[1].plans.map((p) => p.user_id), [ids[RUTH]]);
+  assert.deepEqual((await call(AVI, "GET", `plans?week=${week}&mine=1`))[1].plans, []);
   // a team manager sees and plans only their people
   await call(AVI, "PUT", `team/${ids[JAMES]}`, { user_ids: [ids[RUTH]] });
   [, r] = await call(JAMES, "GET", `plans?week=${week}`);

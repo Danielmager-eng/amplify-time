@@ -76,9 +76,12 @@ entries as gone in one run, nothing is removed and the Clockify screen says so.
   approve, reject or withdraw, a click-through to each week's entries, and "Remind to approve" / "Remind to submit".
 - **Time off.** Team > Time off: an admin adds days off for a person (vacation, sick, other) or a company holiday for
   everyone, as a range (weekends skipped) and full or part days. It lowers that person's available hours on the
-  Dashboard, in Planning and in "track less than capacity" reminders.
+  Dashboard, in Planning and in "track less than capacity" reminders. Days off also show on the Calendar and Timesheet.
 - **Planning.** Admins and team managers set each person's planned hours per project for a week, see them against
-  available hours (after time off) and tracked hours, and can copy last week's plan forward.
+  available hours (after time off) and tracked hours, and can copy last week's plan forward. A grid view (people by
+  projects) fits the whole week on one screen; "By person" shows one card each.
+- **My week.** At the top of the Time tracker everyone sees this week's tracked hours against their available hours,
+  their own plan per project, and time off coming up in the next 30 days.
 - **Invoice export.** Retainers > "Invoice export (CSV)" (rate access only): one line per project for the month with
   hours, billable hours, billable amount, and for monthly retainers the hours and amount over the allocation.
   Code for these three: `src/planning.mts`.
