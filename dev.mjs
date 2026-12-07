@@ -40,7 +40,7 @@ createServer(async (req, res) => {
     const id = Number(/(?:^|;\s*)dev=(\d+)/.exec(req.headers.cookie || "")?.[1]) || 0;
     const email = (await pool.query("select email from users where id=$1", [id])).rows[0]?.email ?? null;
     const out = await handleRequest(pool, new Request(url, { method: req.method, headers: req.headers,
-      body: req.method === "GET" ? undefined : raw }), email);
+      body: req.method === "GET" || req.method === "HEAD" ? undefined : raw }), email);
     send(out.status, Buffer.from(await out.arrayBuffer()), Object.fromEntries(out.headers));
   } catch (e) {
     console.error(e);

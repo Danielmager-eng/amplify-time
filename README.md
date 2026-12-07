@@ -43,6 +43,10 @@ Approvals follow Clockify too: each hour the sync copies Clockify's approval req
 withdrawn) onto the matching person's week here. While a Clockify key is set, submitting, approving and rejecting
 happen in Clockify; the buttons here are hidden and the server refuses them. Reminders still work from here.
 
+Safety: an entry here is only treated as a leftover copy of a Clockify entry when it has the same description and
+length and starts within an hour of it (never for a blank description). If Clockify reports more than 20 linked
+entries as gone in one run, nothing is removed and the Clockify screen says so.
+
 ## Rates, retainers and client reports
 
 - **Rates over time.** On the Team screen a new rate applies from a chosen day; earlier time keeps the rate it had.

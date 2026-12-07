@@ -15,8 +15,9 @@ const DEFAULTS: any = {
     timer: { slack: false, email: false, hours: 10 }, // a timer has run this long
   },
 };
-// Tests swap this for a pretend Slack and Resend.
-export const outbox = { fetch: (url: string, init: RequestInit) => fetch(url, init) };
+// Tests swap this for a pretend Slack and Resend. `gap`: milliseconds between emails, under Resend's 2-a-second limit.
+export const outbox = { fetch: (url: string, init: RequestInit) => fetch(url, init), gap: 550 };
+let lastEmail = 0;
 
 const get = async (db: Db, key: string) => (await db.one("select value from settings where key=?", key))?.value as string | undefined;
 const put = (db: Db, key: string, value: string) =>
@@ -83,10 +84,15 @@ export async function save(db: Db, body: any) {
 
 type Person = { name: string; email: string };
 /** Sends one notice. `people` get the email; Slack gets the same text in the channel. Returns problems, never throws. */
+// The Slack address, Resend key and settings, read once per request or hourly run rather than once per message
+const channels = new WeakMap<Db, Promise<{ slack?: string; resend?: string; c: any }>>();
+const channelsOf = (db: Db) => {
+  if (!channels.has(db)) channels.set(db, (async () => ({ slack: await get(db, "notify_slack"), resend: await get(db, "notify_resend"), c: await config(db) }))());
+  return channels.get(db)!;
+};
 async function send(db: Db, where: { slack: boolean; email: boolean }, people: Person[], subject: string, text: string): Promise<string[]> {
   const problems: string[] = [];
-  const slack = await get(db, "notify_slack"), resend = await get(db, "notify_resend");
-  const c = await config(db);
+  const { slack, resend, c } = await channelsOf(db);
   const post = async (name: string, url: string, headers: any, body: any) => {
     try {
       const res = await outbox.fetch(url, { method: "POST", headers: { "Content-Type": "application/json", ...headers },
@@ -101,6 +107,9 @@ async function send(db: Db, where: { slack: boolean; email: boolean }, people: P
     if (!c.from) problems.push("Email is switched on but no From address is set.");
     else {
       for (const p of people.filter((x) => x.email)) {
+        const wait = lastEmail + outbox.gap - Date.now();
+        if (wait > 0) await new Promise((r) => setTimeout(r, wait));
+        lastEmail = Date.now();
         await post("Resend", "https://api.resend.com/emails", { Authorization: `Bearer ${resend}` },
           { from: c.from, to: [p.email], subject, text: `Hi ${p.name.split(" ")[0]},\n\n${text}\n\nAmplify Time` });
       }
@@ -132,6 +141,11 @@ export async function weekDecided(db: Db, target: number, week: string, state: s
   }
 }
 
+/** Every manager and the people they manage (picked one by one, or through a group they manage), in one query. */
+const managerPairs = (db: Db): Promise<{ manager_id: number; user_id: number }[]> => db.rows(
+  `select manager_id, user_id from team_managers
+   union select g.user_id, m.user_id from group_managers g join group_members m on m.group_id=g.group_id where m.user_id<>g.user_id`);
+
 const hoursText = (seconds: number) => `${(seconds / 3600).toFixed(1)}h`;
 
 /** "Remind to submit": emails each person whose weeks are not sent in. "Remind to approve": emails whoever approves
@@ -153,10 +167,11 @@ export async function remind(db: Db, by: any, kind: "submit" | "approve", userId
     if (s.slack) problems.push(...await send(db, { slack: true, email: false }, [], "Time waiting to be submitted", `${who.map((u) => u.name).join(", ")}: please submit your time (${span}).`));
   } else {
     const approvers = new Map<number, { person: any; names: string[] }>();
+    const pairs = await managerPairs(db);
     for (const u of who) {
-      const managers = (await db.rows(`select manager_id id from team_managers where user_id=?
-        union select g.user_id from group_managers g join group_members m on m.group_id=g.group_id where m.user_id=? and g.user_id<>?`, u.id, u.id, u.id)).map((r) => r.id);
-      const list = managers.length ? people.filter((p) => managers.includes(p.id)) : people.filter((p) => p.role !== "member");
+      // their active managers; the admins when they have none (or every manager has left)
+      const managers = people.filter((p) => pairs.some((x) => x.user_id === u.id && x.manager_id === p.id));
+      const list = managers.length ? managers : people.filter((p) => p.role !== "member");
       for (const p of list) {
         const x = approvers.get(p.id) || { person: p, names: [] };
         x.names.push(u.name);
@@ -191,6 +206,9 @@ export async function run(db: Db, at = Date.now()) {
     result.problems.push(...problems);
   };
   const on = (k: any) => k.slack || k.email;
+  // Each notice is marked as sent, and the mark saved, before it goes out: if the run stops halfway, the next hour
+  // carries on with what is left instead of sending everything again. (The hourly job runs without a transaction.)
+  const mark = () => put(db, "notify_sent", JSON.stringify(sent));
   const people = await db.rows("select id,name,email,role from users where active=1 order by name");
   const list = (names: string[]) => names.join(", ");
 
@@ -199,6 +217,8 @@ export async function run(db: Db, at = Date.now()) {
     const done = new Map((await db.rows(`select user_id, sum(coalesce("end",?)-start)::float8 s from entries where day>=? group by user_id`,
       Math.floor(at / 1000), week)).map((r) => [r.user_id, r.s]));
     const short = people.filter((u) => (done.get(u.id) || 0) < log.hours * 3600);
+    sent.log = week;
+    await mark();
     for (const u of log.email ? short : []) {
       note("log", 1, await send(db, { slack: false, email: true }, [u], "Please log your time",
         `You have ${hoursText(done.get(u.id) || 0)} logged this week, under the ${log.hours}h the team aims for. Please add anything missing.`));
@@ -207,7 +227,6 @@ export async function run(db: Db, at = Date.now()) {
       note("log", log.email ? 0 : short.length, await send(db, { slack: true, email: false }, [], "Time not fully logged this week",
         `Under ${log.hours}h so far: ${list(short.map((u) => `${u.name} (${hoursText(done.get(u.id) || 0)})`))}`));
     }
-    sent.log = week;
   }
 
   const submit = c.kinds.submit;
@@ -217,6 +236,8 @@ export async function run(db: Db, at = Date.now()) {
       `select distinct e.user_id from entries e left join weeks w on w.user_id=e.user_id and w.week=?
        where e.day between ? and ? and coalesce(w.status,'open') in ('open','rejected')`, last, last, addDays(last, 6));
     const late = people.filter((u) => open.some((o) => o.user_id === u.id));
+    sent.submit = week;
+    await mark();
     for (const u of submit.email ? late : []) {
       note("submit", 1, await send(db, { slack: false, email: true }, [u], "Please submit last week's time",
         `Your week of ${last} has time on it but has not been submitted for approval yet.`));
@@ -225,7 +246,6 @@ export async function run(db: Db, at = Date.now()) {
       note("submit", submit.email ? 0 : late.length, await send(db, { slack: true, email: false }, [], "Weeks waiting to be submitted",
         `Week of ${last} not submitted yet: ${list(late.map((u) => u.name))}`));
     }
-    sent.submit = week;
   }
 
   const retainer = c.kinds.retainer;
@@ -240,9 +260,10 @@ export async function run(db: Db, at = Date.now()) {
       const pct = r.used / 3600 / r.sold * 100, key = `${r.id}|${month}`;
       const reached = levels.filter((l) => pct >= l).pop();
       if (!reached || (sent.retainer[key] || 0) >= reached) continue;
+      sent.retainer[key] = reached;
+      await mark();
       note("retainer", 1, await send(db, retainer, admins, `${r.name} is at ${Math.round(pct)}% of its retainer`,
         `${r.name} has used ${hoursText(r.used)} of the ${r.sold}h sold for ${month} (${Math.round(pct)}%).`));
-      sent.retainer[key] = reached;
     }
     for (const key of Object.keys(sent.retainer)) if (!key.endsWith(`|${month}`)) delete sent.retainer[key]; // last month's are done with
   }
@@ -252,9 +273,10 @@ export async function run(db: Db, at = Date.now()) {
     const running = await db.rows(`select e.id, e.start, u.name, u.email from entries e join users u on u.id=e.user_id where e."end" is null`);
     for (const r of running) {
       if (at / 1000 - r.start < timer.hours * 3600 || sent.timer.includes(r.id)) continue;
+      sent.timer.push(r.id);
+      await mark();
       note("timer", 1, await send(db, timer, [r], `${r.name}'s timer is still running`,
         `A timer has been running for ${hoursText(at / 1000 - r.start)}. If it was left on by mistake, stop it and fix the end time.`));
-      sent.timer.push(r.id);
     }
     sent.timer = sent.timer.filter((id: number) => running.some((r) => r.id === id));
   }
@@ -288,6 +310,7 @@ export async function run(db: Db, at = Date.now()) {
         return { ...x, limit, got };
       }).filter((x) => x.limit > 0 && (rule.compare === "less" ? x.got < x.limit : x.got > x.limit));
       sent.reminders[rule.id] = key;
+      await mark();
       if (!hits.length) continue;
       const when = rule.period === "daily" ? `on ${from}` : rule.period === "weekly" ? `in the week of ${from}` : `in ${from.slice(0, 7)}`;
       const word = rule.compare === "less" ? "under" : "over";
@@ -298,9 +321,8 @@ export async function run(db: Db, at = Date.now()) {
             `You tracked ${x.got.toFixed(1)}h ${when}, ${word} the ${x.limit.toFixed(1)}h expected. ${rule.compare === "less" ? "Please add anything missing." : "Please check nothing was logged twice or left running."}`));
         } else {
           const managers = rule.to === "admins" ? people.filter((x) => x.role !== "member").map((x) => ({ ...x, mine: hits }))
-            : await Promise.all(people.map(async (m) => {
-              const team = new Set((await db.rows(`select user_id from team_managers where manager_id=?
-                union select gm.user_id from group_members gm join group_managers g on g.group_id=gm.group_id where g.user_id=?`, m.id, m.id)).map((x) => x.user_id));
+            : await managerPairs(db).then((pairs) => people.map((m) => {
+              const team = new Set(pairs.filter((x) => x.manager_id === m.id).map((x) => x.user_id));
               return { ...m, mine: hits.filter((x) => team.has(x.id) && x.id !== m.id) };
             }));
           for (const m of managers.filter((x) => x.mine.length)) {

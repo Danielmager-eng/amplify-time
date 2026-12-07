@@ -48,6 +48,7 @@ export class Db {
 const pad = (n: number) => String(n).padStart(2, "0");
 const now = () => Math.floor(Date.now() / 1000);
 const isoDay = (d: Date) => d.toISOString().slice(0, 10);
+const thisMonth = () => new Date().toISOString().slice(0, 7);
 const hms = (s: number) => `${pad(Math.floor(s / 3600))}:${pad(Math.floor(s / 60) % 60)}:${pad(s % 60)}`;
 const flag = (v: any) => (v ? 1 : 0);
 const has = (body: any, key: string) => Object.prototype.hasOwnProperty.call(body, key);
@@ -62,7 +63,10 @@ function list(v: any): any[] {
   return v;
 }
 function validDay(day: any): string {
-  if (typeof day !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(day) || Number.isNaN(Date.parse(`${day}T00:00:00Z`))) throw bad();
+  // a real calendar day: 2026-02-30 is refused (JavaScript would quietly read it as March 2)
+  if (typeof day !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(day)) throw bad();
+  const d = new Date(`${day}T00:00:00Z`);
+  if (Number.isNaN(d.getTime()) || d.toISOString().slice(0, 10) !== day) throw bad();
   return day;
 }
 export function addDays(day: string, n: number) {
@@ -106,8 +110,9 @@ export async function log(db: Db, user: any, what: string, about: number | null 
   await db.run("insert into audit(at,user_id,about_id,what) values(?,?,?,?)", now(), user.id, about, what.slice(0, 500));
 }
 
-/** Refuse changes to submitted or approved weeks, and (for members) to old entries. */
-async function checkOpen(db: Db, user: any, ownerId: number, day: string, status?: string) {
+/** Refuse changes to submitted or approved weeks, and (for members) to old entries.
+ *  `running`: a timer still running may always be stopped or deleted by its owner, however long ago it started. */
+async function checkOpen(db: Db, user: any, ownerId: number, day: string, status?: string, running = false) {
   if (status === undefined) {
     status = (await db.one("select status from weeks where user_id=? and week=?", ownerId, weekOf(day)))?.status;
   }
@@ -116,7 +121,7 @@ async function checkOpen(db: Db, user: any, ownerId: number, day: string, status
   }
   // Server clock minus the widest timezone, so a forged offset cannot buy extra days.
   const oldest = addDays(isoDay(new Date(Date.now() - 12 * 3600e3)), -LOCK_DAYS);
-  if (!isAdmin(user) && day < oldest) throw new Fail(409, `Entries older than ${LOCK_DAYS} days are locked. Ask an admin.`);
+  if (!isAdmin(user) && !running && day < oldest) throw new Fail(409, `Entries older than ${LOCK_DAYS} days are locked. Ask an admin.`);
 }
 
 async function visibleProjects(db: Db, user: any) {
@@ -230,7 +235,7 @@ async function saveEntry(db: Db, user: any, body: any, entryId: number | null = 
     old = await db.one("select * from entries where id=?", entryId);
     if (!old || (old.user_id !== user.id && !isAdmin(user))) throw new Fail(404, "Entry not found.");
     await clockifyLocked(db, old);
-    await checkOpen(db, user, old.user_id, old.day);
+    await checkOpen(db, user, old.user_id, old.day, undefined, old.end === null);
   }
   const owner = old ? old.user_id : user.id;
   const start = int(body.start);
@@ -238,18 +243,26 @@ async function saveEntry(db: Db, user: any, body: any, entryId: number | null = 
   const end = body.end === null || body.end === undefined ? null : int(body.end);
   if (!(tz >= -720 && tz <= 840)) throw new Fail(400, "Bad timezone.");
   if (end !== null && !(end - start > 0 && end - start <= 24 * 3600)) {
+    if (old?.end === null && end - start > 24 * 3600) {
+      throw new Fail(400, "This timer ran for more than 24 hours. Change its start time to when you really began, or delete it.");
+    }
     throw new Fail(400, "End must be after start, and within 24 hours.");
   }
   if (start > now() + 86400) throw new Fail(400, "Start is in the future.");
   if (start < 0) throw bad();
   const day = localDay(start, tz);
-  await checkOpen(db, user, owner, day);
+  // a forgotten timer can be stopped, or its start moved later, even once its day is past the lock
+  await checkOpen(db, user, owner, day, undefined, old?.end === null && start >= old.start);
 
   const description = String(body.description ?? "").trim().slice(0, 500);
   const projectId = body.project_id ? int(body.project_id) : null;
   const taskId = body.task_id ? int(body.task_id) : null;
   const tagIds = [...new Set(list(body.tag_ids ?? []).map(int))].sort((a, b) => a - b);
-  if (projectId && !(await visibleProjects(db, user)).some((p) => p.id === projectId && p.active)) {
+  if (projectId && !(await db.one(
+    `select 1 from projects p where p.id=? and p.active=1 and (?::boolean or p.private=0
+       or exists(select 1 from project_members m where m.project_id=p.id and m.user_id=?)
+       or exists(select 1 from project_managers g where g.project_id=p.id and g.user_id=?))`,
+    projectId, isAdmin(user), user.id, user.id))) {
     // an existing entry may keep an archived project
     if (!(old && old.project_id === projectId)) throw new Fail(403, "You do not have access to that project.");
   }
@@ -276,7 +289,7 @@ async function saveEntry(db: Db, user: any, body: any, entryId: number | null = 
       `insert into entries(description,project_id,task_id,billable,start,"end",tz,day,requester,area,user_id)
        values(?,?,?,?,?,?,?,?,?,?,?)`, ...values, owner);
   }
-  for (const t of tagIds) await db.run("insert into entry_tags values(?,?)", entryId, t);
+  if (tagIds.length) await db.run("insert into entry_tags select ?, unnest(?::int[])", entryId, tagIds);
   if (old && old.end && end) { // changes to finished time; starting and stopping a timer is not logged
     const before = await entryText(db, old);
     const after = await entryText(db, await db.one("select * from entries where id=?", entryId));
@@ -493,7 +506,8 @@ async function saveUser(db: Db, user: any, method: string, ident: number | null,
 
 async function replaceLinks(db: Db, table: string, key: string, other: string, ident: number, values: any) {
   await db.run(`delete from ${table} where ${key}=?`, ident);
-  for (const v of new Set(list(values).map(int))) await db.run(`insert into ${table}(${key},${other}) values(?,?)`, ident, v);
+  const ids = [...new Set(list(values).map(int))];
+  if (ids.length) await db.run(`insert into ${table}(${key},${other}) select ?, unnest(?::int[])`, ident, ids);
 }
 
 async function saveProject(db: Db, user: any, ident: number | null, body: any) {
@@ -629,9 +643,19 @@ async function importCsv(db: Db, user: any, body: any) {
   const tags = await lower("select * from tags");
   const clients = await lower("select * from clients");
   const groups = await lower("select * from groups_");
-  // What is already here, read once: used to spot duplicates, locked weeks and weeks that already had time.
+  // What is already here, read once: used to spot duplicates and weeks that already had time. Only the file's own
+  // dates are read (with a week either side, so every week it touches is whole), not the whole history.
+  let lo = Infinity, hi = -Infinity;
+  for (const line of table) {
+    try {
+      const at = toUtc(readWhen(column(line, "start date"), column(line, "start time"), !!body.day_first));
+      if (Number.isFinite(at)) [lo, hi] = [Math.min(lo, at), Math.max(hi, at)];
+    } catch { /* an unreadable row is reported in the main pass */ }
+  }
   const known = new Set<string>(), before = new Map<string, number>();
-  for (const e of await db.rows('select user_id,start,"end",description,day from entries')) {
+  const nearby = lo <= hi ? await db.rows('select user_id,start,"end",description,day from entries where day between ? and ?',
+    isoDay(new Date(lo - 8 * 86400e3)), isoDay(new Date(hi + 8 * 86400e3))) : [];
+  for (const e of nearby) {
     known.add(`${e.user_id}|${e.start}|${e.end}|${e.description}`);
     const key = `${e.user_id}|${weekOf(e.day)}`;
     before.set(key, (before.get(key) || 0) + 1);
@@ -794,42 +818,44 @@ async function bootstrap(db: Db, user: any) {
   } else { // members should not learn the whole client list
     const mine = new Set(projects.map((p) => p.client_id));
     data.clients = data.clients.filter((c: any) => mine.has(c.id));
-    const seen = new Set([...(await fetchEntries(db, user, {})).map((e) => e.user_id), ...team]);
+    // people whose time this person can see (the same rule as fetchEntries), without loading the entries themselves
+    const seen = new Set([...(await db.rows(
+      `select distinct user_id from entries where user_id=? or user_id in (${MANAGED})
+       or project_id in (select project_id from project_managers where user_id=?)`, user.id, user.id, user.id, user.id)).map((r) => r.user_id), ...team]);
     // a project manager also needs names to give people access to their project; no emails either way
     data.users.push(...(await db.rows("select id,name,role,active from users order by name"))
       .filter((u) => u.id !== user.id && (seen.has(u.id) || (tracked.size && u.active))));
   }
   if (tracked.size) {
     data.members = (await db.rows("select * from project_members")).filter((m) => tracked.has(m.project_id));
-    const month = new Date().toISOString().slice(0, 7);
-    const hours: Record<number, number> = {};
-    for (const e of await db.rows(
-      'select e.project_id, e.day, e.start, e."end", p.estimate_monthly from entries e join projects p on p.id=e.project_id')) {
-      if (tracked.has(e.project_id) && (!e.estimate_monthly || e.day.startsWith(month))) {
-        hours[e.project_id] = (hours[e.project_id] || 0) + seconds(e, false);
-      }
-    }
-    data.project_seconds = hours;
+    // tracked time per project, added up by the database: all time, or this month for monthly projects
+    data.project_seconds = Object.fromEntries((await db.rows(
+      `select e.project_id, sum(greatest(0, coalesce(e."end", ?) - e.start))::float8 s
+       from entries e join projects p on p.id=e.project_id
+       where e.project_id = any(?::int[]) and (p.estimate_monthly=0 or e.day like ?)
+       group by e.project_id`, now(), [...tracked], `${thisMonth()}%`)).map((r) => [r.project_id, r.s]));
   }
   data.utilization = await utilization(db);
   if (user.can_rates) {
     data.rates = await db.rows("select * from rates");
     data.rate_history = await db.rows("select * from rate_history order by user_id, from_day desc");
-    // Each project's billable amount, all time, at the rate each person had on the day (same period as project_seconds)
-    const history = new Map<number, any[]>();
-    for (const r of [...data.rate_history].reverse()) history.set(r.user_id, [...(history.get(r.user_id) || []), r]);
-    for (const r of data.rates) if (!history.has(r.user_id)) history.set(r.user_id, [{ ...r, from_day: "2000-01-01" }]); // no history yet
-    const month = new Date().toISOString().slice(0, 7);
-    const amounts: Record<number, number> = {};
-    for (const e of await db.rows(
-      `select e.project_id, e.user_id, e.day, e.start, e."end", p.estimate_monthly from entries e join projects p on p.id=e.project_id
-       where e.billable=1 and e."end" is not null`)) {
-      if (e.estimate_monthly && !e.day.startsWith(month)) continue;
-      let rate = 0;
-      for (const r of history.get(e.user_id) || []) if (r.from_day <= e.day) rate = r.billable || 0;
-      amounts[e.project_id] = (amounts[e.project_id] || 0) + seconds(e, false) / 3600 * rate;
-    }
-    data.project_amounts = Object.fromEntries(Object.entries(amounts).map(([k, v]) => [k, Math.round(v * 100) / 100]));
+    // Each project's billable amount (same period as project_seconds), at the rate each person had on the day.
+    // Time is first added up per person and day, then each day finds its rate: the person's latest rate change on or
+    // before it, or their current rate if they have no rate history yet.
+    data.project_amounts = Object.fromEntries((await db.rows(
+      `with days as (
+         select e.project_id, e.user_id, e.day, sum(greatest(0, e."end" - e.start))::float8 s
+         from entries e join projects p on p.id=e.project_id
+         where e.project_id = any(?::int[]) and e.billable=1 and e."end" is not null and (p.estimate_monthly=0 or e.day like ?)
+         group by e.project_id, e.user_id, e.day)
+       select d.project_id, sum(d.s / 3600 * coalesce(r.billable, 0))::float8 amount
+       from days d
+       left join lateral (select h.billable from rate_history h
+         where h.user_id=d.user_id and h.from_day<=d.day order by h.from_day desc limit 1) rh on true
+       left join rates x on x.user_id=d.user_id
+       cross join lateral (select case when exists(select 1 from rate_history h where h.user_id=d.user_id)
+         then rh.billable else x.billable end billable) r
+       group by d.project_id`, [...allowed], `${thisMonth()}%`)).map((r) => [r.project_id, Math.round(r.amount * 100) / 100]));
   }
   data.project_templates = JSON.parse((await db.one("select value from settings where key='project_templates'"))?.value || "[]");
   return data;
@@ -849,7 +875,7 @@ async function api(db: Db, user: any, method: string, parts: string[], q: any, b
     const e = await db.one("select * from entries where id=?", ident);
     if (!e || (e.user_id !== user.id && !isAdmin(user))) throw new Fail(404, "Entry not found.");
     await clockifyLocked(db, e);
-    await checkOpen(db, user, e.user_id, e.day);
+    await checkOpen(db, user, e.user_id, e.day, undefined, e.end === null);
     await db.run("delete from entries where id=?", ident);
     if (e.end) await log(db, user, `Deleted entry: ${await entryText(db, e)}`, e.user_id);
     return {};
@@ -857,12 +883,12 @@ async function api(db: Db, user: any, method: string, parts: string[], q: any, b
   if (route === "POST weeks") return changeWeek(db, user, body);
   if (route === "GET weektotals") { // each person's tracked time per week (Sunday start), for the Approvals screen
     const from = weekOf(validDay(q.from)), to = validDay(q.to);
-    const team = await teamOf(db, user);
-    const rows = await db.rows(`select user_id, day, sum(coalesce("end",?)-start)::float8 s from entries where day between ? and ? group by user_id, day`,
-      now(), from, to);
+    // only the time this person may see is read: admins everyone, others themselves and their team
+    const rows = await db.rows(`select user_id, day, sum(coalesce("end",?)-start)::float8 s from entries
+      where day between ? and ? and (?::boolean or user_id=? or user_id in (${MANAGED})) group by user_id, day`,
+      now(), from, to, isAdmin(user), user.id, user.id, user.id);
     const out = new Map<string, any>();
     for (const r of rows) {
-      if (!isAdmin(user) && r.user_id !== user.id && !team.has(r.user_id)) continue;
       const key = `${r.user_id}|${weekOf(r.day)}`;
       const x = out.get(key) || { user_id: r.user_id, week: weekOf(r.day), seconds: 0 };
       x.seconds += r.s;
@@ -898,8 +924,9 @@ async function api(db: Db, user: any, method: string, parts: string[], q: any, b
   }
   // Client logos: anyone may see the logos of clients they can see; only owners and admins change them.
   if (route === "GET logos") {
-    const seen = new Set((await visibleProjects(db, user)).map((p: any) => p.client_id));
-    return (await db.rows("select client_id, data from client_logos")).filter((l) => isAdmin(user) || seen.has(l.client_id));
+    if (isAdmin(user)) return db.rows("select client_id, data from client_logos");
+    const seen = [...new Set((await visibleProjects(db, user)).map((p: any) => p.client_id))];
+    return seen.length ? db.rows("select client_id, data from client_logos where client_id = any(?::int[])", seen) : [];
   }
   if ((route === "PUT logos" || route === "DELETE logos") && ident) {
     needAdmin(user);
@@ -1058,7 +1085,7 @@ async function api(db: Db, user: any, method: string, parts: string[], q: any, b
     const any = await db.one("select 1 from rate_history where user_id=?", ident);
     const raw = String(body.from ?? (route === "DELETE rates" ? "" : any ? localDay(now(), int(body.tz ?? 0)) : "all"));
     const from = raw === "all" ? "2000-01-01" : raw;
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(from)) throw new Fail(400, "Choose the date the rate starts.");
+    try { validDay(from); } catch { throw new Fail(400, "Choose the date the rate starts."); }
     if (route === "DELETE rates") {
       await db.run("delete from rate_history where user_id=? and from_day=?", ident, from);
       await log(db, user, `Removed a rate that started ${from}`, ident);
@@ -1136,6 +1163,7 @@ export async function handleRequest(pool: any, req: Request, email: string | nul
     if (client) await client.query("rollback").catch(() => {});
     if (e instanceof Fail) return json(e.status, { error: e.message, ...(e.code ? { code: e.code } : {}) });
     const code = String(e?.code ?? "");
+    if (e?.constraint === "entries_one_running") return json(409, { error: "A timer is already running." });
     if (code.startsWith("23")) return json(409, { error: "That already exists, or refers to something that does not." });
     if (code.startsWith("22")) return json(400, { error: "Some details are missing or invalid." });
     console.error(e);

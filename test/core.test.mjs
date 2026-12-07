@@ -42,6 +42,7 @@ function entry(daysAgo = 0, change = {}) {
   return { description: "work", project_id: project, tag_ids: [tag], start, end: start + 60 * 20, tz: 0, ...change };
 }
 const status = async (...args) => (await call(...args))[0];
+const addDaysUtc = (day, n) => new Date(Date.parse(`${day}T00:00:00Z`) + n * 86400e3).toISOString().slice(0, 10);
 
 test("members never receive rates", async () => {
   assert.equal(await status(CALEB, "PUT", `rates/${ids[RUTH]}`, { billable: 150, cost: 60 }), 200);
@@ -495,11 +496,22 @@ test("Clockify approvals set each week's status here, and approving here waits w
   const real = { ...clockify };
   const req = (state, start, updatedAt, user = "u-ruth") => ({ approvalRequest: { owner: { userId: user, timeZone: "America/New_York" },
     dateRange: { start, end: start }, status: { state, updatedAt } } });
+  const { outbox } = await import("../src/notify.mts");
+  const realOut = outbox.fetch, mail = [];
+  outbox.gap = 0;
+  outbox.fetch = async (url, init) => { if (url.includes("resend")) mail.push(JSON.parse(init.body)); return Response.json({}); };
+  // the "week decided" notice is on, by email
+  await pool.query(`insert into settings(key,value) values('notify_resend','re_test'),
+    ('notify', '{"from":"time@example.com","kinds":{"decided":{"email":true}}}')`);
   const asked = [];
+  // Clockify's week starts on the Monday, at midnight New York time (05:00 UTC in winter); here it is the Sunday before
+  const lastWeek = addDaysUtc(weekOf(new Date().toISOString().slice(0, 10)), -7), weekBefore = addDaysUtc(lastWeek, -7);
+  const monday = (week) => `${addDaysUtc(week, 1)}T05:00:00Z`;
   const answers = {
-    PENDING: [req("PENDING", "2025-03-03T05:00:00Z", "2025-03-08T10:00:00Z"), req("PENDING", "2025-03-10T04:00:00Z", "2025-03-15T10:00:00Z"),
-      req("PENDING", "2025-03-03T05:00:00Z", "2025-03-08T10:00:00Z", "u-stranger")],
-    APPROVED: [req("APPROVED", "2025-03-10T04:00:00Z", "2025-03-16T09:00:00Z")], // the same week, decided later: the newest wins
+    PENDING: [req("PENDING", monday(weekBefore), "2026-01-01T10:00:00Z"), req("PENDING", monday(lastWeek), "2026-01-02T10:00:00Z"),
+      req("PENDING", monday(weekBefore), "2026-01-01T10:00:00Z", "u-stranger"),
+      req("PENDING", "2025-03-03T05:00:00Z", "2025-03-08T10:00:00Z")], // long before the sync window: left alone
+    APPROVED: [req("APPROVED", monday(lastWeek), "2026-01-03T09:00:00Z")], // the same week, decided later: the newest wins
     WITHDRAWN_APPROVAL: [], WITHDRAWN_SUBMISSION: [],
   };
   try {
@@ -517,24 +529,98 @@ test("Clockify approvals set each week's status here, and approving here waits w
       }
       return Response.json([]);
     };
-    let r = (await call(AVI, "POST", "clockify", { days: 7 }))[1].approvals;
+    let r = (await call(AVI, "POST", "clockify", { days: 30 }))[1].approvals;
     assert.deepEqual(r, { pending: 1, approved: 1, rejected: 0, changed: 2, error: "" });
     assert.ok(asked.includes("APPROVED") && asked.includes("REJECTED"));
-    const weeks = (await call(AVI, "GET", "bootstrap"))[1].weeks.filter((w) => w.user_id === ids[RUTH] && w.week < "2025-04-01");
-    assert.deepEqual(weeks.map((w) => [w.week, w.status]).sort(), [["2025-03-02", "submitted"], ["2025-03-09", "approved"]]);
-    assert.equal((await call(AVI, "POST", "clockify", { days: 7 }))[1].approvals.changed, 0); // already in line
+    const weeks = (await call(AVI, "GET", "bootstrap"))[1].weeks.filter((w) => w.user_id === ids[RUTH]);
+    assert.deepEqual(weeks.map((w) => [w.week, w.status]).sort(), [[weekBefore, "submitted"], [lastWeek, "approved"]]);
+    // Ruth is told her week was approved, once
+    assert.deepEqual(mail.map((m) => [m.to[0], m.subject]), [[emails[RUTH], `Week of ${lastWeek} approved`]]);
+    assert.equal((await call(AVI, "POST", "clockify", { days: 30 }))[1].approvals.changed, 0); // already in line
+    assert.equal(mail.length, 1);
     // approving here is refused while Clockify is the master
-    assert.equal(await status(AVI, "POST", "weeks", { week: "2025-03-02", user_id: ids[RUTH], action: "approve" }), 409);
+    assert.equal(await status(AVI, "POST", "weeks", { week: weekBefore, user_id: ids[RUTH], action: "approve" }), 409);
     // a Clockify that fails on approvals does not stop the entry sync
     answers.PENDING = null;
     clockify.fetch = async (url) => url.includes("approval-requests") ? Response.json({ message: "down" }, { status: 500 })
       : url.includes("/users") ? Response.json([]) : Response.json([]);
-    const out = (await call(AVI, "POST", "clockify", { days: 7 }))[1];
+    const out = (await call(AVI, "POST", "clockify", { days: 30 }))[1];
     assert.match(out.approvals.error, /500/);
     assert.equal(out.error, "");
   } finally {
     Object.assign(clockify, real);
+    outbox.fetch = realOut;
   }
+});
+
+test("Clockify sync never removes real entries: different times, blank descriptions, or a mass 'not found'", async () => {
+  const { clockify } = await import("../src/clockify.mts");
+  const real = { ...clockify };
+  const t0 = Math.floor(Date.now() / 1000) - 2 * 86400;
+  const iso = (s) => new Date(s * 1000).toISOString();
+  const theirs = [
+    { id: "k1", description: "Client call", billable: true, timeInterval: { start: iso(t0), end: iso(t0 + 3600) } },
+    { id: "k2", description: "", billable: true, timeInterval: { start: iso(t0 + 7200), end: iso(t0 + 9000) } },
+  ];
+  try {
+    clockify.key = () => "k";
+    clockify.workspace = () => "w1";
+    clockify.fetch = async (url) => {
+      const path = url.replace("https://api.clockify.me/api/v1", "");
+      if (path.startsWith("/workspaces/w1/users")) return Response.json([{ id: "u-ruth", email: emails[RUTH], settings: { timeZone: "UTC" } }]);
+      if (path.startsWith("/workspaces/w1/user/u-ruth/time-entries")) return Response.json(theirs);
+      if (path.startsWith("/workspaces/w1/time-entries/")) return Response.json({ message: "not found" }, { status: 404 });
+      return Response.json([]);
+    };
+    await call(AVI, "POST", "clockify", { days: 7 }); // brings k1 and k2 in
+    // Ruth's own entries here: another "Client call" of the same length five hours later, and a different one
+    const mine = async (description, start, end) => (await call(RUTH, "POST", "entries", { description, project_id: project, tag_ids: [tag], start, end, tz: 0 }))[1].id;
+    const later = await mine("Client call", t0 + 5 * 3600, t0 + 6 * 3600);
+    const other = await mine("Design review", t0 + 7200, t0 + 9000);
+    let [, r] = await call(AVI, "POST", "clockify", { days: 7 });
+    assert.deepEqual([r.removed, r.matched], [0, 0]); // neither is a leftover copy, and neither is taken over
+    const here = (await call(RUTH, "GET", "entries"))[1].map((e) => e.id);
+    assert.ok(here.includes(later) && here.includes(other));
+    // Many linked entries "gone" at once (another workspace or key): nothing is removed, and it says so
+    for (let i = 0; i < 25; i++) {
+      await pool.query(`insert into entries(user_id,description,project_id,billable,start,"end",tz,day,clockify_id)
+        values($1,'old',$2,1,$3,$4,0,$5,$6)`, [ids[RUTH], project, t0 - 3600 * (i + 2), t0 - 3600 * (i + 1), new Date((t0 - 3600 * (i + 2)) * 1000).toISOString().slice(0, 10), `gone${i}`]);
+    }
+    [, r] = await call(AVI, "POST", "clockify", { days: 7 });
+    assert.equal(r.removed, 0);
+    assert.match(r.error, /25 linked entries no longer exist, so none were removed/);
+    assert.equal((await pool.query("select count(*)::int n from entries where clockify_id like 'gone%'")).rows[0].n, 25);
+  } finally {
+    Object.assign(clockify, real);
+  }
+});
+
+test("a forgotten timer can still be stopped or deleted, and only one timer runs at a time", async () => {
+  const started = Math.floor(Date.now() / 1000) - 15 * 86400; // two weeks ago, past the 10-day lock
+  const { rows: [row] } = await pool.query(`insert into entries(user_id,description,project_id,billable,start,"end",tz,day)
+    values($1,'forgot this',$2,1,$3,null,0,$4) returning id`, [ids[RUTH], project, started, new Date(started * 1000).toISOString().slice(0, 10)]);
+  const running = { description: "forgot this", project_id: project, tag_ids: [tag], tz: 0 };
+  // a new timer is refused while it runs, by the code and by the database itself
+  assert.equal(await status(RUTH, "POST", "entries", { ...running, start: Math.floor(Date.now() / 1000), end: null }), 409);
+  await assert.rejects(pool.query(`insert into entries(user_id,start,"end",tz,day) values($1,1,null,0,'2026-01-01')`, [ids[RUTH]]));
+  // stopping it now would be two weeks long: the message says what to do
+  const [code, body] = await call(RUTH, "PUT", `entries/${row.id}`, { ...running, start: started, end: Math.floor(Date.now() / 1000) });
+  assert.equal(code, 400);
+  assert.match(body.error, /more than 24 hours/);
+  // moving its start later is not allowed for old time in general, but it is allowed to rescue a running timer
+  const fixed = started + 3600;
+  assert.equal(await status(RUTH, "PUT", `entries/${row.id}`, { ...running, start: fixed, end: fixed + 1800 }), 200);
+  // once stopped it is ordinary old time again, locked for a member
+  assert.equal(await status(RUTH, "DELETE", `entries/${row.id}`), 409);
+  // a forgotten timer can also just be deleted
+  const { rows: [again] } = await pool.query(`insert into entries(user_id,description,project_id,billable,start,"end",tz,day)
+    values($1,'forgot again',$2,1,$3,null,0,$4) returning id`, [ids[RUTH], project, started, new Date(started * 1000).toISOString().slice(0, 10)]);
+  assert.equal(await status(RUTH, "DELETE", `entries/${again.id}`), 200);
+});
+
+test("rate start dates must be real days", async () => {
+  assert.equal(await status(CALEB, "PUT", `rates/${ids[RUTH]}`, { billable: 100, cost: 50, from: "2026-02-30" }), 400);
+  assert.equal(await status(CALEB, "PUT", `rates/${ids[RUTH]}`, { billable: 100, cost: 50, from: "2026-02-28" }), 200);
 });
 
 test("API keys pasted into the app are checked, stored, and never sent back", async () => {
@@ -577,7 +663,7 @@ test("API keys pasted into the app are checked, stored, and never sent back", as
 test("notifications go where the settings say, once, and never leak the keys", async () => {
   const { outbox, run } = await import("../src/notify.mts");
   const { Db } = await import("../src/core.mts");
-  const real = outbox.fetch;
+  const real = outbox.fetch; outbox.gap = 0;
   const slack = [], mail = [];
   const db = new Db(pool);
   try {
@@ -708,7 +794,7 @@ test("project templates and amounts: admins only, amounts only with rate access"
 test("reminders: admins set rules, bad rules are refused, and people under capacity are told once", async () => {
   const { outbox, run } = await import("../src/notify.mts");
   const { Db } = await import("../src/core.mts");
-  const real = outbox.fetch, mail = [], slack = [];
+  const real = outbox.fetch, mail = [], slack = []; outbox.gap = 0;
   try {
     outbox.fetch = async (url, init) => {
       const body = JSON.parse(init.body);
@@ -749,7 +835,7 @@ test("reminders: admins set rules, bad rules are refused, and people under capac
 
 test("approvals: weekly totals follow who may see them, and reminders go to the right people", async () => {
   const { outbox } = await import("../src/notify.mts");
-  const real = outbox.fetch, mail = [];
+  const real = outbox.fetch, mail = []; outbox.gap = 0;
   try {
     outbox.fetch = async (url, init) => { if (url.includes("resend")) mail.push(JSON.parse(init.body)); return Response.json({}); };
     const body = entry(1);

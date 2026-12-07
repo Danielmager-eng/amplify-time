@@ -5,7 +5,8 @@
 // Each entry remembers its unique Clockify id, so nothing is ever copied twice.
 // The key is pasted in on the Clockify screen and kept in the database (or set as CLOCKIFY_API_KEY on Netlify).
 // It is never sent back to the browser: the screen only learns its last four characters.
-import { bulk, Fail, localDay, weekOf, type Db } from "./core.mts";
+import { addDays, bulk, Fail, localDay, weekOf, type Db } from "./core.mts";
+import { weekDecided } from "./notify.mts";
 
 const PUSH_LIMIT = 40; // per run, so one run always finishes in time; the next run sends the rest
 // Tests swap these for a pretend Clockify.
@@ -193,8 +194,9 @@ export async function sync(db: Db, days: number, push: boolean) {
     const tz = offsetAt(zone, start * 1000);
     // Clockify custom fields "… | Requester" and "… | Delivery Area". Left as they are when Clockify sends no custom fields.
     const custom = (re: RegExp) => {
-      if (!Array.isArray(t.customFieldValues)) return undefined;
-      const v = t.customFieldValues.find((c: any) => re.test(String(c?.name ?? "")))?.value;
+      const field = Array.isArray(t.customFieldValues) ? t.customFieldValues.find((c: any) => re.test(String(c?.name ?? ""))) : undefined;
+      if (!field) return undefined; // Clockify did not send this field: keep what is here
+      const v = field.value;
       return (Array.isArray(v) ? v.join(", ") : String(v ?? "")).trim().slice(0, 200);
     };
     return { owner, start, end, description: String(t.description ?? "").slice(0, 500), project, task, billable: t.billable ? 1 : 0,
@@ -216,25 +218,28 @@ export async function sync(db: Db, days: number, push: boolean) {
   };
   const adopt: any[][] = [], fresh: any[][] = [], freshTags: number[][] = [];
   const taken = new Set<number>(), later: any[] = [], theirList: any[] = [];
-  const near = (a: number, b: number) => Math.abs(a - b) < 12 * 3600; // same working day, whatever the time zone
   const seen = new Set<string>(), matched = new Set(theirs.map((u: any) => mine.get(lower(u.email))));
   let updated = 0, removed = 0;
   const lists = await Promise.all(theirs.map((u: any) =>
     pages(`/workspaces/${ws}/user/${u.id}/time-entries?start=${encodeURIComponent(from.toISOString())}&hydrated=true`, 500, 10)));
+  // Linked entries too old to be in what was read above (their start moved in Clockify), fetched in one query
+  const unseen = lists.flat().map((t: any) => String(t.id)).filter((id) => !linked.has(id));
+  if (unseen.length) {
+    for (const e of await db.rows(`select e.id,e.user_id,e.start,e."end",e.description,e.project_id,e.task_id,e.billable,e.requester,e.area,e.clockify_id,
+        coalesce((select string_agg(x.tag_id::text, ',' order by x.tag_id) from entry_tags x where x.entry_id=e.id),'') tags
+        from entries e where e.clockify_id = any(?::text[])`, unseen)) linked.set(e.clockify_id, e);
+  }
+  const lengthOf = (t: any) => (Date.parse(t.timeInterval.end) - Date.parse(t.timeInterval.start)) / 1000;
   for (let i = 0; i < theirs.length; i++) {
     const owner = mine.get(lower(theirs[i].email))!;
     const zone = theirs[i].settings?.timeZone || "UTC";
     for (const t of lists[i]) {
       if (!t.timeInterval?.end || seen.has(t.id)) continue; // still running: it comes across once it is stopped
+      seen.add(t.id); // even when skipped below, so a linked one is not looked up again as if deleted
+      // checked before anything is made for it, so a skipped entry creates no projects, tasks or tags
+      if (!(lengthOf(t) > 0 && lengthOf(t) <= 24 * 3600)) { skip("length is zero or over 24 hours"); continue; }
       const w = await wanted(t, owner, zone);
-      if (!(w.end - w.start > 0 && w.end - w.start <= 24 * 3600)) { skip("length is zero or over 24 hours"); continue; }
-      seen.add(t.id);
       let row = linked.get(t.id);
-      if (!row) { // linked, but too old to be in what was read above
-        row = await db.one(`select e.id,e.user_id,e.start,e."end",e.description,e.project_id,e.task_id,e.billable,e.requester,e.area,
-          coalesce((select string_agg(x.tag_id::text, ',' order by x.tag_id) from entry_tags x where x.entry_id=e.id),'') tags
-          from entries e where e.clockify_id=?`, t.id);
-      }
       theirList.push(w);
       if (!row) {
         row = unlinked.get(`${owner}|${w.start}|${w.end}`)?.shift();
@@ -245,10 +250,13 @@ export async function sync(db: Db, days: number, push: boolean) {
     }
   }
   // Second chance for entries with no exact match, e.g. a CSV-imported entry whose times were changed in Clockify
-  // afterwards: same person, same description and the same day is the same entry (the closest start wins).
+  // afterwards: same person, same description and a start within 3 hours is the same entry (the closest start wins).
+  // A blank description never matches: too many unrelated entries share it.
   const spare = local.filter((e) => !e.clockify_id && !taken.has(e.id));
+  const close = (a: number, b: number) => Math.abs(a - b) <= 3 * 3600;
   for (const [t, w] of later) {
-    const options = spare.filter((e) => !taken.has(e.id) && e.user_id === w.owner && near(e.start, w.start) && lower(e.description) === lower(w.description));
+    const options = !lower(w.description) ? [] : spare.filter((e) => !taken.has(e.id) && e.user_id === w.owner && close(e.start, w.start)
+      && lower(e.description) === lower(w.description));
     const row = options.sort((a, b) => Math.abs(a.start - w.start) - Math.abs(b.start - w.start))[0];
     if (row) {
       taken.add(row.id); adopt.push([row.id, t.id]);
@@ -265,28 +273,40 @@ export async function sync(db: Db, days: number, push: boolean) {
   const ids = await bulk(db, `insert into entries(user_id,description,project_id,task_id,billable,start,"end",tz,day,clockify_id,requester,area)`, fresh, "returning id");
   await bulk(db, "insert into entry_tags", freshTags.flatMap((list, i) => list.map((tag) => [ids[i], tag])), "on conflict do nothing");
   // Entries here, for people in Clockify, that match nothing in Clockify. An exact copy of a Clockify entry (same person,
-  // day, description and length) is a leftover duplicate and is removed; the rest are listed on the Clockify screen.
+  // description and length, starting within an hour of it) is a leftover duplicate and is removed; the rest are listed
+  // on the Clockify screen. A blank description is never treated as a copy.
   const extra: number[] = [], copied = new Set<any>();
   for (const e of spare) {
     if (taken.has(e.id) || e.start < since || !matched.has(e.user_id)) continue;
-    const twin = theirList.find((w) => !copied.has(w) && w.owner === e.user_id && near(w.start, e.start)
+    const twin = lower(e.description) && theirList.find((w) => !copied.has(w) && w.owner === e.user_id && Math.abs(w.start - e.start) <= 3600
       && w.end - w.start === e.end - e.start && lower(w.description) === lower(e.description));
     if (twin) { copied.add(twin); await db.run("delete from entries where id=? and clockify_id is null", e.id); removed++; }
     else extra.push(e.id);
   }
   // Linked entries Clockify no longer lists: each is asked for by its id first, so only a truly deleted one is removed here.
-  const missing = local.filter((e) => e.clockify_id && e.start >= since && matched.has(e.user_id) && !seen.has(e.clockify_id));
-  for (const e of missing.slice(0, 60)) {
-    let still: any = null;
-    try {
-      still = await call("GET", `/workspaces/${ws}/time-entries/${e.clockify_id}?hydrated=true`);
-    } catch (err: any) {
-      if (!(err instanceof Fail) || !/\((400|404)\)/.test(err.message)) throw err;
-    }
-    if (!still) { await db.run("delete from entries where id=?", e.id); removed++; continue; }
-    if (!still.timeInterval?.end) continue;
+  // Asked five at a time. If Clockify says many are gone at once (a changed workspace or key, or a Clockify fault),
+  // nothing is removed: that is far more likely a problem than a mass deletion, and it is reported instead.
+  const missing = local.filter((e) => e.clockify_id && e.start >= since && matched.has(e.user_id) && !seen.has(e.clockify_id)).slice(0, 60);
+  const answers: any[] = [];
+  for (let i = 0; i < missing.length; i += 5) {
+    answers.push(...await Promise.all(missing.slice(i, i + 5).map(async (e) => {
+      try {
+        return await call("GET", `/workspaces/${ws}/time-entries/${e.clockify_id}?hydrated=true`);
+      } catch (err: any) {
+        if (err instanceof Fail && /\((400|404)\)/.test(err.message)) return null; // gone
+        throw err;
+      }
+    })));
+  }
+  const gone = missing.filter((_, i) => !answers[i]);
+  let held = "";
+  if (gone.length > 20) held = `Clockify says ${gone.length} linked entries no longer exist, so none were removed. Check the workspace and key on this screen.`;
+  else for (const e of gone) { await db.run("delete from entries where id=?", e.id); removed++; }
+  for (let i = 0; i < missing.length; i++) {
+    const still = answers[i];
+    if (!still?.timeInterval?.end || !(lengthOf(still) > 0 && lengthOf(still) <= 24 * 3600)) continue;
     const who = theirs.find((u: any) => u.id === still.userId);
-    if (who && await align(e, await wanted(still, mine.get(lower(who.email))!, who.settings?.timeZone || "UTC"))) updated++;
+    if (who && await align(missing[i], await wanted(still, mine.get(lower(who.email))!, who.settings?.timeZone || "UTC"))) updated++;
   }
 
   // ---- push: here -> Clockify ----
@@ -299,12 +319,30 @@ export async function sync(db: Db, days: number, push: boolean) {
     const projectIds = new Map((await pages(`/workspaces/${ws}/projects`)).map((p: any) => [lower(p.name), p.id]));
     const tagIds = new Map((await pages(`/workspaces/${ws}/tags`)).map((t: any) => [lower(t.name), t.id]));
     const entryTags = new Map<number, string[]>();
-    for (const r of await db.rows("select x.entry_id, t.name from entry_tags x join tags t on t.id=x.tag_id")) {
+    for (const r of await db.rows("select x.entry_id, t.name from entry_tags x join tags t on t.id=x.tag_id where x.entry_id = any(?::int[])",
+      waiting.map((e) => e.id))) {
       entryTags.set(r.entry_id, [...(entryTags.get(r.entry_id) || []), r.name]);
     }
+    // Clockify's tasks, for the projects that need one (read once per project)
+    const taskIds = new Map<string, string>();
+    for (const project of new Set(waiting.filter((e) => e.task && projectIds.has(lower(e.project))).map((e) => lower(e.project)))) {
+      for (const t of await pages(`/workspaces/${ws}/projects/${projectIds.get(project)}/tasks`)) taskIds.set(`${project}|${lower(t.name)}`, t.id);
+    }
+    // Clockify's "… | Requester" and "… | Delivery Area" custom fields (read only when an entry has one to send)
+    const fieldIds: { requester?: string; area?: string } = {};
+    if (waiting.some((e) => e.requester || e.area)) {
+      const fields = await call("GET", `/workspaces/${ws}/custom-fields`);
+      fieldIds.requester = fields.find((f: any) => /requester/i.test(String(f?.name ?? "")))?.id;
+      fieldIds.area = fields.find((f: any) => /delivery area/i.test(String(f?.name ?? "")))?.id;
+    }
+    // Anything Clockify cannot hold is not sent: the next pull would copy Clockify's version back and lose it here.
     const ready = waiting.filter((e) => {
       if (!userIds.has(e.user_id)) { skip("person is not in Clockify"); return false; }
       if (e.project && !projectIds.has(lower(e.project))) { skip(`project is not in Clockify: ${e.project}`.slice(0, 120)); return false; }
+      if (e.task && !taskIds.has(`${lower(e.project)}|${lower(e.task)}`)) { skip(`task is not in Clockify: ${e.task}`.slice(0, 120)); return false; }
+      const missingTag = (entryTags.get(e.id) || []).find((n) => !tagIds.has(lower(n)));
+      if (missingTag) { skip(`tag is not in Clockify: ${missingTag}`.slice(0, 120)); return false; }
+      if ((e.requester && !fieldIds.requester) || (e.area && !fieldIds.area)) { skip("Requester or Delivery Area field is not in Clockify"); return false; }
       return true;
     }).slice(0, PUSH_LIMIT);
     for (let i = 0; i < ready.length && !error; i += 5) { // five at a time keeps under Clockify's rate limit
@@ -313,7 +351,11 @@ export async function sync(db: Db, days: number, push: boolean) {
           start: new Date(e.start * 1000).toISOString(), end: new Date(e.end * 1000).toISOString(),
           description: e.description, billable: !!e.billable,
           ...(e.project ? { projectId: projectIds.get(lower(e.project)) } : {}),
-          tagIds: (entryTags.get(e.id) || []).map((n) => tagIds.get(lower(n))).filter(Boolean),
+          ...(e.task ? { taskId: taskIds.get(`${lower(e.project)}|${lower(e.task)}`) } : {}),
+          tagIds: (entryTags.get(e.id) || []).map((n) => tagIds.get(lower(n))),
+          ...(e.requester || e.area ? { customFields: [
+            ...(e.requester ? [{ customFieldId: fieldIds.requester, value: e.requester }] : []),
+            ...(e.area ? [{ customFieldId: fieldIds.area, value: e.area }] : [])] } : {}),
         });
         return [String(made.id), e.id];
       }));
@@ -328,9 +370,8 @@ export async function sync(db: Db, days: number, push: boolean) {
     left = (await db.one(`select count(*)::int n from entries where clockify_id is null and "end" is not null and day>=?`, fromDay)).n;
   }
   // ---- approvals: Clockify's weekly approval requests set each week's status here (Clockify is the master) ----
-  const approvals = await syncApprovals(db, ws, new Map(theirs.map((u: any) => [u.id, mine.get(lower(u.email))])));
+  const approvals = await syncApprovals(db, ws, new Map(theirs.map((u: any) => [u.id, mine.get(lower(u.email))])), from.getTime() - 7 * 86400e3);
   // ---- match check: hours per person per week, here and in Clockify, for whole weeks the sync looked at ----
-  const weekOf = (day: string) => { const d = new Date(day + "T12:00:00Z"); d.setUTCDate(d.getUTCDate() - d.getUTCDay()); return d.toISOString().slice(0, 10); };
   const firstWeek = (() => { const w = weekOf(fromDay); return w < fromDay ? new Date(Date.parse(w + "T12:00:00Z") + 7 * 86400e3).toISOString().slice(0, 10) : w; })();
   const tally = new Map<string, { week: string; user_id: number; here: number; theirs: number }>();
   const add = (user_id: number, day: string, secs: number, side: "here" | "theirs") => {
@@ -351,22 +392,28 @@ export async function sync(db: Db, days: number, push: boolean) {
     return { week, here: people.reduce((n, p) => n + p.here, 0), theirs: people.reduce((n, p) => n + p.theirs, 0),
       off: people.filter((p) => Math.abs(p.diff) >= 60) }; // under a minute is rounding, not a difference
   });
-  const result = { at: Math.floor(Date.now() / 1000), compare, days, pulled: fresh.length, matched: adopt.length, updated, removed, sent, waiting: left, pushed: push, skipped, error, extra: extra.slice(0, 300), approvals };
+  const result = { at: Math.floor(Date.now() / 1000), compare, days, pulled: fresh.length, matched: adopt.length, updated, removed, sent, waiting: left, pushed: push, skipped, error: error || held, extra: extra.slice(0, 300), approvals };
   await save(db, "clockify_sync", JSON.stringify(result));
   return result;
 }
 
 // Clockify's approval states, as week statuses here. A withdrawn submission is open again.
 const STATES: Record<string, string> = { PENDING: "submitted", APPROVED: "approved", WITHDRAWN_APPROVAL: "rejected", REJECTED: "rejected", WITHDRAWN_SUBMISSION: "open" };
-/** Copies every approval request in Clockify to the matching person's week here. Never throws: problems are reported. */
-async function syncApprovals(db: Db, ws: string, people: Map<string, number>) {
+/** Copies Clockify's approval requests for weeks starting on or after `since` to the matching person's week here.
+ *  Never throws: problems are reported. */
+async function syncApprovals(db: Db, ws: string, people: Map<string, number>, since: number) {
   const out = { pending: 0, approved: 0, rejected: 0, changed: 0, error: "" };
+  const startOf = (item: any) => Date.parse((item?.approvalRequest ?? item)?.dateRange?.start ?? (item?.approvalRequest ?? item)?.start ?? "");
   try {
     const latest = new Map<string, { user_id: number; week: string; status: string; at: string }>();
     for (const state of Object.keys(STATES)) {
-      let list: any[];
-      try {
-        list = await pages(`/workspaces/${ws}/approval-requests?status=${state}&sort-column=START&sort-order=DESCENDING`, 50, 40);
+      const list: any[] = [];
+      try { // newest first, so paging stops at the first page that reaches back past the window
+        for (let page = 1; page <= 40; page++) {
+          const part = await call("GET", `/workspaces/${ws}/approval-requests?status=${state}&sort-column=START&sort-order=DESCENDING&page-size=50&page=${page}`);
+          list.push(...part);
+          if (part.length < 50 || part.some((x: any) => startOf(x) < since)) break;
+        }
       } catch (e: any) {
         if (e instanceof Fail && /\(400\)/.test(e.message)) continue; // a state this Clockify does not filter by
         throw e;
@@ -377,7 +424,7 @@ async function syncApprovals(db: Db, ws: string, people: Map<string, number>) {
         const start = r?.dateRange?.start ?? r?.start;
         if (!user || !start) continue;
         const ms = Date.parse(start);
-        if (Number.isNaN(ms)) continue;
+        if (Number.isNaN(ms) || ms < since) continue;
         // the week's first day in the person's own timezone (Clockify stores it as a moment in time)
         const day = new Date(ms + offsetAt(r?.owner?.timeZone || "UTC", ms) * 60000 + 3600e3).toISOString().slice(0, 10);
         const week = weekOf(day);
@@ -396,6 +443,11 @@ async function syncApprovals(db: Db, ws: string, people: Map<string, number>) {
       await db.run(`insert into weeks(user_id,week,status,decided_by) values(?,?,?,null)
         on conflict(user_id,week) do update set status=excluded.status`, w.user_id, w.week, w.status);
       out.changed++;
+      // the "week approved / rejected" notice, as when deciding here; only for recent weeks, so a first sync never
+      // sends a notice for every old week
+      if ((w.status === "approved" || w.status === "rejected") && w.week >= addDays(new Date().toISOString().slice(0, 10), -21)) {
+        await weekDecided(db, w.user_id, w.week, w.status, { name: "a manager in Clockify" });
+      }
     }
   } catch (e: any) {
     out.error = e instanceof Fail ? e.message : "Could not read approvals from Clockify.";

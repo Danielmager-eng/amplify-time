@@ -9,12 +9,10 @@ export default async () => {
   const pool = new pg.Pool({ connectionString: getConnectionString(), max: 1 });
   const client = await pool.connect();
   try {
-    await client.query("begin");
+    // No transaction on purpose: each "sent" mark is saved as it is made, so a run that stops halfway never resends.
     const result = await run(new Db(client));
-    await client.query("commit");
     if (Object.keys(result.sent).length || result.problems.length) console.log("Notifications", result);
   } catch (e) {
-    await client.query("rollback").catch(() => {});
     console.error("Notifications failed", e);
   } finally {
     client.release();
