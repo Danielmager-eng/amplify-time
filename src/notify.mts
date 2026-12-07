@@ -120,6 +120,12 @@ async function send(db: Db, where: { slack: boolean; email: boolean }, people: P
   return problems;
 }
 
+/** A notice to every active admin, on Slack and by email (whichever is set up). Returns problems, never throws. */
+export async function alertAdmins(db: Db, subject: string, text: string) {
+  const admins = await db.rows("select name, email from users where active=1 and role<>'member'");
+  return send(db, { slack: true, email: true }, admins, subject, text);
+}
+
 /** One HTML email (a client report) to each address, through Resend. Returns problems, never throws. */
 export async function emailHtml(db: Db, to: string[], mail: { subject: string; html: string; text: string; attachments: any[] }): Promise<string[]> {
   const { resend, c } = await channelsOf(db);

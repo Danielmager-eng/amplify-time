@@ -7,6 +7,8 @@ import * as hub from "./hubspot.mts";
 import * as notify from "./notify.mts";
 import * as reports from "./reports.mts";
 import * as planning from "./planning.mts";
+import * as backup from "./backup.mts";
+import * as jobs from "./jobs.mts";
 
 pg.types.setTypeParser(20, Number); // bigint columns (clock times) come back as numbers
 
@@ -1125,7 +1127,17 @@ async function api(db: Db, user: any, method: string, parts: string[], q: any, b
   }
   if (name === "notify") { // Slack and email notifications; see notify.mts
     needAdmin(user);
-    if (route === "GET notify") return notify.status(db);
+    if (route === "GET notify") {
+      const last = (await db.one("select value from settings where key='backup_last'"))?.value;
+      return { ...(await notify.status(db)), jobs: await jobs.jobsStatus(db), backup: last ? JSON.parse(last) : null,
+        backup_to: (await db.rows("select name from users where active=1 and role<>'member' and can_rates=1 order by name")).map((u) => u.name) };
+    }
+    if (route === "POST notify" && body.backup) { // "Email a backup now": the nightly job, run by hand
+      if (!user.can_rates) throw new Fail(403, "Only admins with rate access can send a backup.");
+      const r = await backup.emailBackup(db);
+      await log(db, user, "Emailed a backup");
+      return r;
+    }
     if (route === "PUT notify") {
       await notify.save(db, body);
       await log(db, user, "Changed notification settings");
@@ -1232,6 +1244,13 @@ export async function handleRequest(pool: any, req: Request, email: string | nul
       response = new Response(csvText(head, lines.map((l) => [l.client, l.project, l.type, l.hours, l.billable_hours, l.amount,
         l.allocation ?? "", l.over_hours, l.over_amount, String(l.client_id), String(l.project_id)])), { headers: { ...SAFE,
         "Content-Type": "text/csv; charset=utf-8", "Content-Disposition": `attachment; filename="Invoice_lines_${String(q.month).replace(/[^\d-]/g, "")}.csv"` } });
+    } else if (parts[0] === "backup.json.gz" && parts.length === 1 && req.method === "GET") {
+      // everything, rates included, so only admins with rate access
+      if (user.role === "member" || !user.can_rates) throw new Fail(403, "Only admins with rate access can download a backup.");
+      const file = backup.pack(await backup.dump(db));
+      await log(db, user, "Downloaded a backup");
+      response = new Response(file, { headers: { ...SAFE, "Content-Type": "application/gzip",
+        "Content-Disposition": `attachment; filename="amplify-time-backup-${new Date().toISOString().slice(0, 10)}.json.gz"` } });
     } else if (parts[0] === "export.csv" && parts.length === 1 && req.method === "GET") {
       const [head, lines] = await exportRows(db, await fetchEntries(db, user, q), !!user.can_rates);
       response = new Response(csvText(head, lines), { headers: { ...SAFE, "Content-Type": "text/csv; charset=utf-8",

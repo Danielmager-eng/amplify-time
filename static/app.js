@@ -1440,7 +1440,29 @@ async function notifyScreen() {
         say(r.problems.length ? r.problems.join(' ') : count ? `Sent ${count}.` : 'Nothing was due.', !r.problems.length);
       }), el('span', { className: 'muted' }, 'Checked automatically every hour. Slack messages go to the one channel the webhook belongs to; emails go to each person.')),
       n.last ? el('div', { className: 'note' }, `Last sent ${when(n.last.at)}: ${Object.entries(n.last.sent).map(([kind, c]) => `${c} ${kind}`).join(', ') || 'nothing'}.`,
-        n.last.problems.map(p => el('div', { className: 'warn' }, p))) : null)];
+        n.last.problems.map(p => el('div', { className: 'warn' }, p))) : null),
+    // the jobs that run on their own, and whether their last run worked
+    card(el('div', { className: 'bar head' }, 'Background jobs'),
+      el('div', { className: 'checklist' }, n.jobs.map(j => el('div', { className: 'checkitem' + (j.ok ? ' ok' : '') },
+        el('span', { className: 'checkmark' + (j.ok === null ? ' idle' : '') }, j.ok ? '✓' : j.ok === null ? '–' : '!'),
+        el('div', {}, el('div', {}, el('b', {}, j.name), el('span', { className: 'muted small' }, j.at ? `  Last run ${when(j.at)}` : '')),
+          el('div', { className: 'small ' + (j.ok === false ? 'overtext' : 'muted') }, j.ok === false && j.since ? `Failing since ${when(j.since)}: ${j.note}` : j.note))))),
+      el('div', { className: 'note' }, 'If a job fails, every admin gets a Slack message and an email straight away, a reminder each day it keeps failing, and a note when it works again.')),
+    card(el('div', { className: 'bar head' }, 'Backups'),
+      el('div', { className: 'note' },
+        el('div', {}, n.backup_to.length ? `Every night at 2am (New York time) a backup of everything is emailed to ${n.backup_to.join(', ')} (the admins with rate access, since it holds rates). API keys are never included.`
+          : 'No active admin has rate access, so the nightly backup has nobody to go to. Give someone rate access on the Team screen.'),
+        n.backup ? el('div', {}, n.backup.error ? `Last attempt ${when(n.backup.at)} was not emailed:`
+          : `Last backup ${when(n.backup.at)}: ${n.backup.records} records, ${(n.backup.bytes / 1024).toFixed(0)} KB, emailed to ${n.backup.to} admin${n.backup.to === 1 ? '' : 's'}.`) : el('div', {}, 'No backup emailed yet.'),
+        n.backup?.error ? el('div', { className: 'warn' }, n.backup.error) : null,
+        el('div', {}, 'Keep the emails, or save the files somewhere safe. To restore one, see “Backups” in the README.')),
+      data.me.can_rates ? el('div', { className: 'bar' },
+        el('a', { className: 'button outline', href: '/api/backup.json.gz' }, 'Download a backup now'),
+        button('Email a backup now', async () => {
+          const r = await api('POST', 'notify', { backup: true });
+          await render();
+          say(r.error ? r.error : `Backup emailed to ${r.to} admin${r.to === 1 ? '' : 's'}.`, !r.error);
+        })) : null)];
 }
 
 // Where an admin pastes an API key. The key goes to the server and is never shown again, only its last four characters.

@@ -1093,3 +1093,123 @@ test("moving off Clockify: side-by-side check, the switch, the copy to Clockify,
     Object.assign(clockify, real);
   }
 });
+
+test("background jobs: a failure alerts the admins once a day until it works again, then says so", async () => {
+  const { runOn, record, jobsStatus } = await import("../src/jobs.mts");
+  const { outbox } = await import("../src/notify.mts");
+  const realOut = outbox.fetch, posts = [];
+  outbox.gap = 0;
+  outbox.fetch = async (url, init) => { posts.push({ url, body: JSON.parse(init.body) }); return Response.json({}); };
+  await pool.query(`insert into settings(key,value) values('notify_slack','https://hooks.slack.com/services/T/B/x'),('notify_resend','re_test'),
+    ('notify', '{"from":"time@example.com"}')`);
+  const client = await pool.connect();
+  try {
+    // nothing to do (not connected): not recorded, no alert
+    assert.equal(await runOn(client, "hubspot", async () => null), null);
+    // a thrown error rolls the work back, is recorded, and alerts every admin on Slack and by email
+    const out = await runOn(client, "hubspot", async (db) => { await db.run("update users set name='changed' where id=?", ids[RUTH]); throw new Error("HubSpot said no"); });
+    assert.deepEqual([out.ok, out.note], [false, "HubSpot said no"]);
+    assert.equal((await pool.query("select name from users where id=$1", [ids[RUTH]])).rows[0].name, RUTH);
+    const slack = posts.filter((p) => p.url.includes("slack")), mail = posts.filter((p) => p.url.includes("resend"));
+    assert.equal(slack.length, 1);
+    assert.match(slack[0].body.text, /HubSpot sync is failing.*HubSpot said no/s);
+    const admins = (await pool.query("select email from users where active=1 and role<>'member'")).rows.map((r) => r.email).sort();
+    assert.deepEqual(mail.map((m) => m.body.to[0]).sort(), admins);
+    // failing again the same day: no new alert. A result that reports an error is a failure too.
+    posts.length = 0;
+    await runOn(client, "hubspot", async () => ({ error: "Rate limited" }));
+    assert.equal(posts.length, 0);
+    const status = (await jobsStatus(new (await import("../src/core.mts")).Db(client))).find((j) => j.job === "hubspot");
+    assert.deepEqual([status.ok, status.note], [false, "Rate limited"]);
+    // a day later, still failing: a reminder
+    const db = new (await import("../src/core.mts")).Db(client);
+    await record(db, "hubspot", { ok: false, note: "Still down" }, Math.floor(Date.now() / 1000) + 86400 + 60);
+    assert.match(posts.find((p) => p.url.includes("slack")).body.text, /still failing/);
+    // works again: one "works again" note, then quiet
+    posts.length = 0;
+    await runOn(client, "hubspot", async () => ({ services: 3 }));
+    assert.match(posts.find((p) => p.url.includes("slack")).body.text, /HubSpot sync works again/);
+    posts.length = 0;
+    await runOn(client, "hubspot", async () => ({ services: 3 }));
+    assert.equal(posts.length, 0);
+    // the Notifications screen lists every job
+    const jobsShown = (await call(AVI, "GET", "notify"))[1].jobs;
+    assert.deepEqual(jobsShown.map((j) => [j.job, j.ok]), [["clockify", null], ["notify", null], ["hubspot", true], ["backup", null]]);
+  } finally {
+    client.release();
+    outbox.fetch = realOut;
+  }
+});
+
+test("backups: only admins with rate access get one, it holds everything but API keys, and it restores into a fresh database", async () => {
+  const { dump, pack, unpack, restore } = await import("../src/backup.mts");
+  const { Db } = await import("../src/core.mts");
+  // some of everything
+  await call(CALEB, "PUT", `rates/${ids[RUTH]}`, { billable: 120, cost: 50, from: "all" });
+  for (let i = 0; i < 3; i++) await call(RUTH, "POST", "entries", entry(i + 1, { description: `work ${i}` }));
+  await call(AVI, "POST", "timeoff", { user_id: ids[RUTH], from: "2026-12-14", to: "2026-12-18" });
+  await call(AVI, "PUT", "plans", { week: "2026-12-13", user_id: ids[RUTH], project_id: project, hours: 12 });
+  await pool.query(`insert into settings(key,value) values('clockify_key','ck-secret'),('notify_resend','re_secret'),('hubspot_token','hs'),('notify_slack','https://hooks.slack.com/services/T/B/x')`);
+
+  assert.equal(await status(RUTH, "GET", "backup.json.gz"), 403);
+  assert.equal(await status(AVI, "GET", "backup.json.gz"), 403); // an admin without rate access
+  const [code, bytes, res] = await call(CALEB, "GET", "backup.json.gz");
+  assert.equal(code, 200);
+  assert.match(res.headers.get("content-disposition"), /amplify-time-backup-\d{4}-\d{2}-\d{2}\.json\.gz/);
+  const data = unpack(bytes);
+  assert.equal(data.tables.entries.rows.length, 3);
+  assert.equal(data.tables.rate_history.rows.length, 1);
+  assert.equal(data.tables.time_off.rows.length, 5);
+  const keys = data.tables.settings.rows.map((r) => r[data.tables.settings.columns.indexOf("key")]);
+  for (const k of ["clockify_key", "notify_resend", "hubspot_token", "notify_slack"]) assert.equal(keys.includes(k), false);
+  assert.equal(JSON.stringify(data).includes("secret"), false);
+  assert.throws(() => unpack(new Uint8Array([1, 2, 3])), /not an Amplify Time backup/);
+
+  // restore into a fresh, empty database: everything comes back, and new records carry on after the restored ids
+  const before = await dump(new Db(pool));
+  await database.reset();
+  await database.applyMigrations("netlify/database/migrations");
+  await pool.query("insert into settings(key,value) values('clockify_key','kept-key')");
+  const client = await pool.connect();
+  try {
+    await client.query("begin");
+    const out = await restore(new Db(client), unpack(pack(data)));
+    await client.query("commit");
+    assert.deepEqual(out.skipped, []);
+  } finally {
+    client.release();
+  }
+  const after = await dump(new Db(pool));
+  for (const t of Object.keys(before.tables)) {
+    if (t === "audit") continue; // downloading the backup added a line after the snapshot above
+    assert.deepEqual(after.tables[t], before.tables[t], `table ${t}`);
+  }
+  assert.equal((await pool.query("select value from settings where key='clockify_key'")).rows[0].value, "kept-key"); // keys already there stay
+  const [made, e] = await call(RUTH, "POST", "entries", entry(0, { description: "after restore" }));
+  assert.equal(made, 200);
+  assert.ok(e.id > Math.max(...data.tables.entries.rows.map((r) => r[0])));
+});
+
+test("the nightly backup is emailed to the admins with rate access", async () => {
+  const { outbox } = await import("../src/notify.mts");
+  const realOut = outbox.fetch, mail = [];
+  outbox.gap = 0;
+  outbox.fetch = async (url, init) => { mail.push(JSON.parse(init.body)); return Response.json({}); };
+  try {
+    await call(RUTH, "POST", "entries", entry(1));
+    assert.equal(await status(AVI, "POST", "notify", { backup: true }), 403);
+    let r = (await call(CALEB, "POST", "notify", { backup: true }))[1];
+    assert.match(r.error, /Resend key/); // email not set up yet: reported, so the job alerts
+    await pool.query(`insert into settings(key,value) values('notify_resend','re_test'),('notify', '{"from":"time@example.com"}')`);
+    r = (await call(CALEB, "POST", "notify", { backup: true }))[1];
+    assert.equal(r.error, "");
+    const rated = (await pool.query("select email from users where active=1 and role<>'member' and can_rates=1")).rows.map((u) => u.email);
+    assert.deepEqual(mail.map((m) => m.to[0]).sort(), rated.sort());
+    assert.match(mail[0].attachments[0].filename, /^amplify-time-backup-.*\.json\.gz$/);
+    const { unpack } = await import("../src/backup.mts");
+    assert.equal(unpack(Buffer.from(mail[0].attachments[0].content, "base64")).tables.entries.rows.length, 1);
+    assert.equal((await call(CALEB, "GET", "notify"))[1].backup.records > 0, true);
+  } finally {
+    outbox.fetch = realOut;
+  }
+});

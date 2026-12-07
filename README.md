@@ -109,6 +109,27 @@ On the Notifications screen an admin pastes a Slack incoming-webhook address and
 notices go to Slack, email or both, and when: reminders to log and to submit time, week approved or rejected, retainer
 alerts at chosen percentages, and timers left running. They are checked every hour. The code is in `src/notify.mts`.
 
+## Background jobs and backups (Netlify build only)
+
+Four jobs run on their own: the Clockify sync (hourly), notifications (hourly), the HubSpot sync (daily) and the
+nightly backup. All of them run through `src/jobs.mts`. If one fails, every admin gets a Slack message and an email
+straight away, a reminder each day it keeps failing, and a note when it works again. The Notifications screen shows
+each job's last run.
+
+**Backups.** Every night at 07:00 UTC a gzipped JSON file of every table is emailed to the admins with rate access
+(it holds rates). API keys and the Slack webhook are never included. Admins with rate access can also download one,
+or email one, from the Notifications screen. The code is in `src/backup.mts`.
+
+**Restoring a backup.** Point `DATABASE_URL` at the database to restore into (a fresh one first, if you can):
+
+```
+node scripts/restore.mts amplify-time-backup-2026-12-08.json.gz          # shows what the file holds, changes nothing
+DATABASE_URL=postgres://... node scripts/restore.mts <file> --yes          # replaces everything in that database
+```
+
+The restore runs in one transaction (all or nothing) and keeps any API keys already in that database. Paste the
+others in again on their screens. `npm test` restores a backup into a fresh database and checks every table matches.
+
 ## HubSpot Services (Netlify build only)
 
 Admins link each project to a HubSpot Service on the HubSpot screen. The app then writes four "Amplify Time" fields onto
