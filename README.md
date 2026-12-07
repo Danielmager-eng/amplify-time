@@ -74,9 +74,17 @@ entries as gone in one run, nothing is removed and the Clockify screen says so.
   each project's amount for people with rate access.
 - **Approvals.** Pending, Unsubmitted and Archive tabs, grouped by week (or by person), with tick boxes for bulk
   approve, reject or withdraw, a click-through to each week's entries, and "Remind to approve" / "Remind to submit".
+- **Time off.** Team > Time off: an admin adds days off for a person (vacation, sick, other) or a company holiday for
+  everyone, as a range (weekends skipped) and full or part days. It lowers that person's available hours on the
+  Dashboard, in Planning and in "track less than capacity" reminders.
+- **Planning.** Admins and team managers set each person's planned hours per project for a week, see them against
+  available hours (after time off) and tracked hours, and can copy last week's plan forward.
+- **Invoice export.** Retainers > "Invoice export (CSV)" (rate access only): one line per project for the month with
+  hours, billable hours, billable amount, and for monthly retainers the hours and amount over the allocation.
+  Code for these three: `src/planning.mts`.
 
-Rates over time, the ID columns in exports, logos, utilization, group managers, reminders, templates and client
-report emails are in the Netlify build only.
+Rates over time, the ID columns in exports, logos, utilization, group managers, reminders, templates, client
+report emails, time off, planning and the invoice export are in the Netlify build only.
 
 ## Notifications (Netlify build only)
 

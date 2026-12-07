@@ -927,3 +927,73 @@ test("monthly client reports: admins set them up, amounts stay with rate access,
     outbox.fetch = real;
   }
 });
+
+test("time off: admins add it, weekends are skipped, people see their own and holidays, and it lowers available hours", async () => {
+  const { offHours } = await import("../src/planning.mts");
+  const { Db } = await import("../src/core.mts");
+  // Monday 2026-12-14 to Sunday 2026-12-20: five workdays
+  assert.equal(await status(RUTH, "POST", "timeoff", { user_id: ids[RUTH], from: "2026-12-14", to: "2026-12-20" }), 403);
+  let [code, out] = await call(AVI, "POST", "timeoff", { user_id: ids[RUTH], from: "2026-12-14", to: "2026-12-20", kind: "pto", note: "Ski trip" });
+  assert.deepEqual([code, out.days], [200, 5]);
+  assert.equal(await status(AVI, "POST", "timeoff", { user_id: ids[RUTH], from: "2026-12-19", to: "2026-12-20" }), 400); // weekend only
+  assert.equal(await status(AVI, "POST", "timeoff", { user_id: null, from: "2026-12-25", kind: "pto" }), 400); // everyone = holiday
+  assert.equal(await status(AVI, "POST", "timeoff", { user_id: ids[JAMES], from: "2026-12-30", to: "2026-12-29" }), 400);
+  assert.equal(await status(AVI, "POST", "timeoff", { user_id: null, from: "2026-12-25", kind: "holiday", note: "Christmas" }), 200);
+  assert.equal(await status(AVI, "POST", "timeoff", { user_id: ids[JAMES], from: "2026-12-16", hours: 4, kind: "sick" }), 200);
+  // Ruth sees her own and the holiday, not James's sick half-day
+  const mine = (await call(RUTH, "GET", "bootstrap"))[1].time_off;
+  assert.deepEqual([mine.filter((t) => t.user_id === ids[RUTH]).length, mine.filter((t) => t.user_id === null).length, mine.some((t) => t.user_id === ids[JAMES])], [5, 1, false]);
+  // hours off: a full day is the week / 5 (40h standard), the holiday counts for everyone, part days as given
+  const off = await offHours(new Db(pool), "2026-12-14", "2026-12-31");
+  assert.deepEqual([off.get(ids[RUTH]), off.get(ids[JAMES]), off.get(ids[AVI])], [48, 12, 8]);
+  // a range is removed in one go
+  assert.equal(await status(RUTH, "DELETE", `timeoff/${out.batch}`), 403);
+  assert.equal(await status(AVI, "DELETE", `timeoff/${out.batch}`), 200);
+  assert.equal((await offHours(new Db(pool), "2026-12-14", "2026-12-18")).get(ids[RUTH]), undefined);
+});
+
+test("planning: admins and team managers plan their people's weeks, against tracked time and time off", async () => {
+  const week = weekOf(localDay(Math.floor(Date.now() / 1000), 0));
+  const lastWeek = new Date(Date.parse(`${week}T00:00:00Z`) - 7 * 86400e3).toISOString().slice(0, 10);
+  await call(RUTH, "POST", "entries", entry());
+  assert.equal(await status(RUTH, "GET", `plans?week=${week}`), 403);
+  assert.equal(await status(RUTH, "PUT", "plans", { week, user_id: ids[RUTH], project_id: project, hours: 10 }), 403);
+  assert.equal(await status(AVI, "PUT", "plans", { week, user_id: ids[RUTH], project_id: project, hours: 200 }), 400);
+  assert.equal(await status(AVI, "PUT", "plans", { week: lastWeek, user_id: ids[RUTH], project_id: project, hours: 12 }), 200);
+  assert.equal(await status(AVI, "PUT", "plans", { week: lastWeek, user_id: ids[JAMES], project_id: project, hours: 6 }), 200);
+  // copying last week fills this week, without touching anything already planned
+  assert.equal(await status(AVI, "PUT", "plans", { week, user_id: ids[RUTH], project_id: project, hours: 10 }), 200);
+  assert.equal((await call(AVI, "POST", "plans", { week }))[1].copied, 1); // only James's row; Ruth's stays 10
+  let [, r] = await call(AVI, "GET", `plans?week=${week}`);
+  assert.deepEqual(r.plans.map((p) => [p.user_id, p.hours]).sort(), [[ids[RUTH], 10], [ids[JAMES], 6]].sort());
+  assert.equal(r.actual.find((a) => a.user_id === ids[RUTH]).seconds, 1200); // tracked this week
+  // a team manager sees and plans only their people
+  await call(AVI, "PUT", `team/${ids[JAMES]}`, { user_ids: [ids[RUTH]] });
+  [, r] = await call(JAMES, "GET", `plans?week=${week}`);
+  assert.deepEqual([...new Set(r.plans.map((p) => p.user_id))].sort(), [ids[RUTH], ids[JAMES]].sort()); // Ruth and himself
+  assert.equal(await status(JAMES, "PUT", "plans", { week, user_id: ids[RUTH], project_id: project, hours: 8 }), 200);
+  assert.equal(await status(JAMES, "PUT", "plans", { week, user_id: ids[AVI], project_id: project, hours: 8 }), 403);
+  // blank hours removes the row
+  assert.equal(await status(AVI, "PUT", "plans", { week, user_id: ids[RUTH], project_id: project, hours: "" }), 200);
+  assert.equal((await call(AVI, "GET", `plans?week=${week}`))[1].plans.some((p) => p.user_id === ids[RUTH]), false);
+});
+
+test("invoice export: rate access only, billable amount at each person's rate, and retainer overage", async () => {
+  const month = "2026-11";
+  await call(CALEB, "PUT", `rates/${ids[RUTH]}`, { billable: 100, cost: 40, from: "all" });
+  // a 10-hour monthly retainer with 12 billable hours in November
+  await pool.query("update projects set estimate_monthly=1, estimate_hours=10 where id=$1", [project]);
+  for (let i = 0; i < 4; i++) {
+    const start = Date.parse(`${month}-0${i + 2}T14:00:00Z`) / 1000;
+    await pool.query(`insert into entries(user_id,description,project_id,billable,start,"end",tz,day) values($1,'work',$2,1,$3,$4,0,$5)`,
+      [ids[RUTH], project, start, start + 3 * 3600, `${month}-0${i + 2}`]);
+  }
+  assert.equal(await status(AVI, "GET", `invoice.csv?month=${month}`), 403);
+  assert.equal(await status(CALEB, "GET", "invoice.csv?month=2026-13"), 400);
+  const [code, csv] = await call(CALEB, "GET", `invoice.csv?month=${month}`);
+  assert.equal(code, 200);
+  const lines = csv.trim().split(/\r?\n/);
+  assert.match(lines[0], /^Client,Project,Type,Hours,Billable hours,Billable amount,Monthly allocation,Hours over allocation,Amount over allocation/);
+  const row = lines.find((l) => l.includes("Monthly retainer"));
+  assert.match(row, /,12\.00,12\.00,1200\.00,10\.00,2\.00,200\.00,/);
+});

@@ -6,6 +6,7 @@ import * as clock from "./clockify.mts";
 import * as hub from "./hubspot.mts";
 import * as notify from "./notify.mts";
 import * as reports from "./reports.mts";
+import * as planning from "./planning.mts";
 
 pg.types.setTypeParser(20, Number); // bigint columns (clock times) come back as numbers
 
@@ -837,6 +838,7 @@ async function bootstrap(db: Db, user: any) {
        group by e.project_id`, now(), [...tracked], `${thisMonth()}%`)).map((r) => [r.project_id, r.s]));
   }
   data.utilization = await utilization(db);
+  data.time_off = await planning.timeOffVisible(db, user, team, isAdmin(user));
   if (user.can_rates) {
     data.rates = await db.rows("select * from rates");
     data.rate_history = await db.rows("select * from rate_history order by user_id, from_day desc");
@@ -925,6 +927,33 @@ async function api(db: Db, user: any, method: string, parts: string[], q: any, b
   }
   // Client logos: anyone may see the logos of clients they can see; only owners and admins change them.
   // Monthly client reports by email (see reports.mts): admins set them up, preview them and send them
+  // Time off (Team > Time off): admins add and remove it; everyone sees their own, their team's and holidays
+  if (route === "POST timeoff") {
+    needAdmin(user);
+    const out = await planning.addTimeOff(db, body);
+    await log(db, user, `Added time off (${out.kind}): ${out.from} to ${out.to}, ${out.days} workday${out.days === 1 ? "" : "s"}${out.user_id ? "" : ", everyone"}`, out.user_id);
+    return out;
+  }
+  if (route === "DELETE timeoff" && ident) {
+    needAdmin(user);
+    const gone = await planning.removeTimeOff(db, ident);
+    await log(db, user, `Removed time off: ${gone[0].day} to ${gone[gone.length - 1].day}`, gone[0].user_id);
+    return {};
+  }
+  // Planning: planned hours per person, project and week, against tracked time. Admins plan anyone, team managers their people.
+  if (route === "GET plans") {
+    if (!isAdmin(user) && !(await teamOf(db, user)).size) throw new Fail(403, "Only admins and team managers plan time.");
+    return planning.weekPlan(db, user, await teamOf(db, user), isAdmin(user), q.week);
+  }
+  if (route === "PUT plans") {
+    if (!isAdmin(user) && !(await teamOf(db, user)).has(Number(body.user_id))) throw new Fail(403, "You can plan only your own people's time.");
+    return planning.savePlan(db, body);
+  }
+  if (route === "POST plans") { // copy last week's plan into this week
+    const team = await teamOf(db, user);
+    if (!isAdmin(user) && !team.size) throw new Fail(403, "Only admins and team managers plan time.");
+    return planning.copyPlans(db, body.week, isAdmin(user) ? null : [...team]);
+  }
   if (route === "GET reportschedules") {
     needAdmin(user);
     return reports.schedules(db);
@@ -1181,6 +1210,15 @@ export async function handleRequest(pool: any, req: Request, email: string | nul
       response = new Response(await excelExport(db, user, q, body), { headers: { ...SAFE,
         "Content-Type": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         "Content-Disposition": `attachment; filename="Time_Report_${span}.xlsx"` } });
+    } else if (parts[0] === "invoice.csv" && parts.length === 1 && req.method === "GET") {
+      // month-end lines ready for invoicing: money, so only for people with rate access
+      if (!user.can_rates) throw new Fail(403, "You do not have access to rates.");
+      const lines = await planning.invoiceLines(db, String(q.month ?? ""));
+      const head = ["Client", "Project", "Type", "Hours", "Billable hours", "Billable amount", "Monthly allocation", "Hours over allocation",
+        "Amount over allocation", "Client ID", "Project ID"];
+      response = new Response(csvText(head, lines.map((l) => [l.client, l.project, l.type, l.hours, l.billable_hours, l.amount,
+        l.allocation ?? "", l.over_hours, l.over_amount, String(l.client_id), String(l.project_id)])), { headers: { ...SAFE,
+        "Content-Type": "text/csv; charset=utf-8", "Content-Disposition": `attachment; filename="Invoice_lines_${String(q.month).replace(/[^\d-]/g, "")}.csv"` } });
     } else if (parts[0] === "export.csv" && parts.length === 1 && req.method === "GET") {
       const [head, lines] = await exportRows(db, await fetchEntries(db, user, q), !!user.can_rates);
       response = new Response(csvText(head, lines), { headers: { ...SAFE, "Content-Type": "text/csv; charset=utf-8",

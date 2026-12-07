@@ -604,6 +604,10 @@ function retainerPace(thisMonth) {
 // Utilization: billable hours against each person's available hours, next to the team target.
 // Available hours = weekly hours / 5 for each workday (Monday to Friday) so far. The team line adds everyone up.
 let utilPeriod = 'month';
+// Hours off for one person between two days (company holidays count for everyone). A full day = their week / 5.
+const hoursOff = (id, weekHours, from, to) => (data.time_off || [])
+  .filter(t => t.day >= from && t.day <= to && (t.user_id === null || t.user_id === id))
+  .reduce((n, t) => n + Math.min(t.hours ?? weekHours / 5, weekHours / 5), 0);
 function utilizationCard(entries, today, month) {
   const u = data.utilization || { target: 75, hours: 40, weekly: {} };
   const from = utilPeriod === 'week' ? weekOf(today) : month;
@@ -614,7 +618,7 @@ function utilizationCard(entries, today, month) {
   const rows = people.map(p => {
     const mine = list.filter(e => e.user_id === p.id);
     const tracked = sum(mine) / 3600, billable = sum(mine.filter(e => e.billable)) / 3600;
-    const capacity = weekly(p) / 5 * days;
+    const capacity = Math.max(0, weekly(p) / 5 * days - hoursOff(p.id, weekly(p), from, today));
     const util = capacity ? billable / capacity * 100 : null, load = capacity ? tracked / capacity * 100 : null;
     const [label, cls] = util === null ? ['Not counted', 'pill off']
       : load > 110 ? ['Overloaded', 'pill over'] : util < u.target - 10 ? ['Has room', 'pill room'] : util > u.target + 15 ? ['Stretched', 'pill hot'] : ['On target', 'pill'];
@@ -653,7 +657,7 @@ function utilizationCard(entries, today, month) {
         el('span', { className: 'time' }, `${r.billable.toFixed(1)}h`),
         el('span', { className: 'ucell' }, r.util === null ? '-' : [meter(r.util), el('span', { className: 'time' }, `${r.util.toFixed(0)}%`)]),
         el('span', {}, el('span', { className: r.cls, title: r.load === null ? '' : `${r.load.toFixed(0)}% of available hours tracked` }, r.label))))),
-    el('div', { className: 'note' }, 'Utilization is billable hours divided by available hours so far. Has room: more than 10 points under target. Overloaded: more than 110% of available hours tracked. Set someone’s week to 0 to leave them out of the team total.'));
+    el('div', { className: 'note' }, 'Utilization is billable hours divided by available hours so far (time off and company holidays are taken out). Has room: more than 10 points under target. Overloaded: more than 110% of available hours tracked. Set someone’s week to 0 to leave them out of the team total.'));
 }
 // For anyone who sees other people's time: who has logged what this week, with the people who have logged nothing on top.
 function weekByPerson(week) {
@@ -983,8 +987,8 @@ const tabsBar = (tabs, current, set) => el('div', { className: 'ttabs' },
   tabs.map(([k, label]) => button(label, () => { set(k); return render(); }, current === k ? 'on' : '')));
 
 async function team() {
-  const body = teamTab === 'groups' ? groupsTab() : teamTab === 'reminders' ? remindersTab() : membersTab();
-  return [tabsBar([['members', 'Members'], ['groups', 'Groups'], ['reminders', 'Reminders']], teamTab, k => { teamTab = k; }),
+  const body = teamTab === 'groups' ? groupsTab() : teamTab === 'reminders' ? remindersTab() : teamTab === 'timeoff' ? timeOffTab() : membersTab();
+  return [tabsBar([['members', 'Members'], ['groups', 'Groups'], ['timeoff', 'Time off'], ['reminders', 'Reminders']], teamTab, k => { teamTab = k; }),
     el('div', { className: 'tabbody' }, ...body)];
 }
 
@@ -1142,6 +1146,51 @@ function groupsTab() {
 // Reminders: "If [people] track [less] than [their work capacity] on a [weekly] basis, send [them] a reminder".
 const blankRule = () => ({ everyone: true, users: [], groups: [], compare: 'less', amount: 'capacity', period: 'weekly', to: 'them', email: true, slack: false, on: true });
 let ruleDraft = blankRule();
+// Team > Time off: vacation, sick days and company holidays. They lower available hours in utilization, reminders and planning.
+const toDraft = { who: '', from: '', to: '', kind: 'pto', hours: '', note: '', past: false };
+const OFF_KINDS = [['pto', 'Vacation / PTO'], ['sick', 'Sick'], ['holiday', 'Company holiday'], ['other', 'Other']];
+function timeOffTab() {
+  const today = iso(new Date());
+  const nameOf = id => id === null ? 'Everyone' : data.users.find(u => u.id === id)?.name || '?';
+  // the days added together are one line: first to last day
+  const batches = [...Map.groupBy(data.time_off || [], t => t.batch ?? t.id)].map(([batch, days]) => ({ batch, days, first: days[0], from: days[0].day, to: days[days.length - 1].day }))
+    .filter(b => toDraft.past || b.to >= today).sort((a, b) => a.from.localeCompare(b.from));
+  const add = async () => {
+    const holiday = toDraft.who === '' ;
+    await api('POST', 'timeoff', { user_id: holiday ? null : Number(toDraft.who), from: toDraft.from, to: toDraft.to || toDraft.from,
+      kind: holiday ? 'holiday' : toDraft.kind, hours: toDraft.hours, note: toDraft.note });
+    Object.assign(toDraft, { from: '', to: '', hours: '', note: '' });
+    await refresh();
+    say('Time off added.', true);
+  };
+  const form = el('div', { className: 'card offform' },
+    el('div', { className: 'offrow' },
+      el('label', {}, 'Who', select(data.users.filter(u => u.active).map(u => [u.id, u.name]), toDraft.who, v => { toDraft.who = v; return render(); }, 'Everyone (company holiday)')),
+      el('label', {}, 'From', el('input', { type: 'date', value: toDraft.from, onchange: e => { toDraft.from = e.target.value; if (!toDraft.to || toDraft.to < toDraft.from) toDraft.to = toDraft.from; render(); } })),
+      el('label', {}, 'To', el('input', { type: 'date', value: toDraft.to, min: toDraft.from, onchange: e => { toDraft.to = e.target.value; } })),
+      toDraft.who === '' ? null : el('label', {}, 'Type', select(OFF_KINDS.filter(k => k[0] !== 'holiday'), toDraft.kind, v => { toDraft.kind = v; })),
+      el('label', {}, 'Hours a day', el('input', { type: 'number', min: 0.5, max: 24, step: 0.5, placeholder: 'Full day', value: toDraft.hours, style: 'width:90px',
+        oninput: e => { toDraft.hours = e.target.value; } })),
+      el('label', { className: 'grow' }, 'Note', input(toDraft.note, v => { toDraft.note = v; }, { placeholder: 'Optional' })),
+      button('Add time off', add, 'primary')),
+    el('div', { className: 'muted small' }, 'Weekends are skipped. A full day is that person’s weekly hours / 5.'));
+  const list = el('div', { className: 'card tlist' },
+    el('div', { className: 'trow thead' }, el('div', { className: 'acol', style: 'flex:1.4' }, 'Who'), el('div', { className: 'acol', style: 'flex:1.6' }, 'Days'),
+      el('div', { className: 'acol' }, 'Type'), el('div', { className: 'acol' }, 'Hours a day'), el('div', { className: 'acol', style: 'flex:1.5' }, 'Note'), el('div', { className: 'acol aact' }, '')),
+    batches.length ? batches.map(b => el('div', { className: 'trow' },
+      el('div', { className: 'acol strong', style: 'flex:1.4' }, nameOf(b.first.user_id)),
+      el('div', { className: 'acol', style: 'flex:1.6' }, b.from === b.to ? dayLabel(b.from) : `${dayLabel(b.from)} - ${dayLabel(b.to)}`, el('span', { className: 'muted small' }, `  ${b.days.length} workday${b.days.length === 1 ? '' : 's'}`)),
+      el('div', { className: 'acol' }, el('span', { className: 'apill' + (b.first.kind === 'holiday' ? ' ok' : b.first.kind === 'sick' ? ' no' : ' wait') }, OFF_KINDS.find(k => k[0] === b.first.kind)?.[1] || b.first.kind)),
+      el('div', { className: 'acol' }, b.first.hours ? `${b.first.hours}h` : 'Full day'),
+      el('div', { className: 'acol muted', style: 'flex:1.5' }, b.first.note || ''),
+      el('div', { className: 'acol aact' }, button('Remove', async () => {
+        if (!confirm(`Remove this time off (${b.days.length} day${b.days.length === 1 ? '' : 's'})?`)) return;
+        await api('DELETE', `timeoff/${b.batch}`); await refresh();
+      }, 'link danger'))))
+      : el('div', { className: 'note' }, toDraft.past ? 'No time off yet.' : 'No time off coming up.'));
+  return [form, list, el('div', { className: 'divider' }, button(toDraft.past ? 'Hide past time off' : 'Show past time off', () => { toDraft.past = !toDraft.past; return render(); }, 'outline small'))];
+}
+
 function remindersTab() {
   const rules = data.reminders || [];
   const saveAll = async list => { data.reminders = await api('PUT', 'reminders', { reminders: list }); await render(); };
@@ -1749,7 +1798,10 @@ async function retainers() {
       el('div', { className: 'card stat' }, el('div', {}, ended ? 'Month' : 'Workdays gone'),
         el('div', { className: 'big' }, ended ? 'Closed' : `${gone} of ${total}`))),
     el('span', { className: 'spacer' }),
-    button('‹', go(-1), 'stepper'), el('span', { className: 'monthlabel' }, monthName(ret.month)), button('›', go(1), 'stepper'));
+    button('‹', go(-1), 'stepper'), el('span', { className: 'monthlabel' }, monthName(ret.month)), button('›', go(1), 'stepper'),
+    // month-end lines for invoicing: each project's billable hours and amount, and any retainer overage
+    data.me.can_rates ? el('a', { className: 'button outline', href: `/api/invoice.csv?month=${ret.month}`,
+      title: 'One line per project: billable hours and amount at each person’s rate, and hours and amount over each retainer’s allocation' }, 'Invoice export (CSV)') : null);
 
   const breakdown = (list, key, title) => {
     const groups = groupBy(list, e => e[key] || '(none)').map(([n, l]) => [n, sum(l)]).sort((a, b) => b[1] - a[1]);
@@ -1900,19 +1952,86 @@ async function scheduleCard(client) {
     el('div', { className: 'note' }, 'On the 1st at 9am (the Notifications screen’s timezone) last month’s report goes out by the email set up there. The month shown above is what Preview and Send now use.'));
 }
 
+// ---------- Planning: planned hours per person and project for a week, against available and tracked hours ----------
+const plan = { week: '', person: '', adding: {} };
+async function planningScreen() {
+  const today = iso(new Date());
+  plan.week ||= weekOf(today);
+  const r = await api('GET', `plans?week=${plan.week}`);
+  const u = data.utilization || { hours: 40, weekly: {} };
+  const people = data.users.filter(p => p.active && (isAdmin() || data.team.includes(p.id)) && (!plan.person || p.id == plan.person));
+  const projectOf = id => data.projects.find(p => p.id === id);
+  const h = n => `${n.toFixed(1)}h`;
+  const save = (userId, projectId) => async v => {
+    await api('PUT', 'plans', { week: plan.week, user_id: userId, project_id: projectId, hours: v });
+    return render();
+  };
+  const go = n => () => { plan.week = addDays(plan.week, 7 * n); plan.adding = {}; return render(); };
+  let teamPlanned = 0, teamAvailable = 0, teamTracked = 0;
+  const blocks = people.map(p => {
+    const weekly = u.weekly[p.id] ?? u.hours;
+    const available = Math.max(0, weekly - (r.off[p.id] || 0));
+    const mine = r.plans.filter(x => x.user_id === p.id), done = r.actual.filter(x => x.user_id === p.id);
+    const ids = [...new Set([...mine.map(x => x.project_id), ...done.map(x => x.project_id), ...(plan.adding[p.id] || [])])];
+    const planned = mine.reduce((n, x) => n + x.hours, 0), tracked = done.reduce((n, x) => n + x.seconds, 0) / 3600;
+    if (weekly) { teamPlanned += planned; teamAvailable += available; teamTracked += tracked; }
+    const [label, cls] = !weekly ? ['Not counted', 'pill off'] : !available && !planned ? ['Off this week', 'pill off'] : planned > available + 0.5 ? ['Overbooked', 'pill over']
+      : planned < available * 0.8 ? ['Has room', 'pill room'] : ['Fully planned', 'pill'];
+    const rows = ids.map(id => {
+      const pl = mine.find(x => x.project_id === id)?.hours || 0, tr = (done.find(x => x.project_id === id)?.seconds || 0) / 3600;
+      const pr = projectOf(id);
+      return el('div', { className: 'trow' },
+        el('div', { className: 'acol', style: 'flex:2' }, dot(pr?.color), pr ? `${pr.name}` : '(hidden project)', pr ? el('span', { className: 'muted small', style: 'margin-left:6px' }, pr.client) : null),
+        el('div', { className: 'acol' }, el('input', { type: 'number', min: 0, max: 168, step: 0.5, value: pl || '', placeholder: '0', style: 'width:80px',
+          onchange: guard(e => save(p.id, id)(e.target.value)) })),
+        el('div', { className: 'acol time' }, h(tr)),
+        el('div', { className: 'acol time ' + (pl && tr > pl * 1.1 ? 'overtext' : '') }, pl ? `${tr - pl >= 0 ? '+' : ''}${(tr - pl).toFixed(1)}h` : '-'));
+    });
+    const choices = data.projects.filter(x => x.active && !ids.includes(x.id)).map(x => [x.id, `${x.client}: ${x.name}`]);
+    return el('div', { className: 'card tlist planblock' },
+      el('div', { className: 'tbarhead planhead' }, el('strong', {}, p.name),
+        el('span', { className: 'muted small' }, `${h(planned)} planned of ${h(available)} available${r.off[p.id] ? ` (${h(r.off[p.id])} off)` : ''}  ·  ${h(tracked)} tracked`),
+        el('span', { className: 'spacer' }), el('span', { className: cls }, label)),
+      el('div', { className: 'trow thead' }, el('div', { className: 'acol', style: 'flex:2' }, 'Project'), el('div', { className: 'acol' }, 'Planned'),
+        el('div', { className: 'acol' }, 'Tracked'), el('div', { className: 'acol' }, 'Difference')),
+      rows.length ? rows : el('div', { className: 'note' }, 'Nothing planned or tracked this week.'),
+      el('div', { className: 'planadd' }, select(choices, '', v => { if (v) { (plan.adding[p.id] ||= []).push(Number(v)); } return render(); }, '+ Add a project')));
+  });
+  const meter = el('div', { className: 'umeter big' }, el('div', { className: 'ufill' + (teamPlanned <= teamAvailable ? ' good' : ''), style: `width:${Math.min(100, teamAvailable ? teamPlanned / teamAvailable * 100 / 1.2 : 0)}%` }),
+    el('div', { className: 'utarget', style: `left:${100 / 1.2}%`, title: 'Fully planned' }));
+  return [el('div', { className: 'bar reporttop' },
+      el('span', { className: 'datebox' }, el('span', { className: 'cal' }), weekSpan(plan.week)),
+      button('‹', go(-1), 'stepper'), button('›', go(1), 'stepper'),
+      plan.week !== weekOf(today) ? button('This week', () => { plan.week = weekOf(today); return render(); }, 'link') : null,
+      select(data.users.filter(p => p.active && (isAdmin() || data.team.includes(p.id))).map(p => [p.id, p.name]), plan.person, v => { plan.person = v; return render(); }, 'Everyone'),
+      el('span', { className: 'spacer' }),
+      button('Copy last week’s plan', async () => {
+        const out = await api('POST', 'plans', { week: plan.week });
+        say(out.copied ? `Copied ${out.copied} planned row${out.copied === 1 ? '' : 's'} from last week.` : 'Nothing new to copy from last week.', true);
+        return render();
+      }, 'outline')),
+    card(el('div', { className: 'utop' },
+      el('div', { className: 'ubig' }, el('small', {}, 'Team planned'), el('b', {}, teamAvailable ? `${Math.round(teamPlanned / teamAvailable * 100)}%` : '-'),
+        el('span', { className: 'muted small' }, 'of available hours')),
+      el('div', { className: 'umid' }, meter, el('div', { className: 'muted small' }, `${h(teamPlanned)} planned  ·  ${h(teamAvailable)} available after time off  ·  ${h(teamTracked)} tracked`)))),
+    ...blocks,
+    el('div', { className: 'note' }, 'Type the hours each person should spend on each project this week. Available = their weekly hours (set on the Dashboard) less time off (Team > Time off). Overbooked: more planned than available. Has room: under 80% planned. Difference: tracked minus planned.')];
+}
+
 const span12 = e => e.end ?`${clock12(new Date(e.start * 1000))} - ${clock12(new Date(e.end * 1000))}` : 'running';
 
 // third item: who sees the menu link (the server enforces access on its own)
 const screens = { tracker: ['Time tracker', tracker], calendar: ['Calendar', calendar], timesheet: ['Timesheet', timesheet], dashboard: ['Dashboard', dashboard], reports: ['Reports', reports],
   retainers: ['Retainers', retainers, () => isAdmin() || data.managed.length], clientreport: ['Client report', clientReport, () => isAdmin() || data.managed.length],
-  approvals: ['Approvals', approvals, () => isAdmin() || data.team.length], projects: ['Projects', projects],
+  approvals: ['Approvals', approvals, () => isAdmin() || data.team.length], planning: ['Planning', planningScreen, () => isAdmin() || data.team.length],
+  projects: ['Projects', projects],
   team: ['Team', team, isAdmin], clients: ['Clients', clientsScreen, isAdmin], tags: ['Tags', tagsScreen, isAdmin], importer: ['Import', importer, isAdmin],
   clockify: ['Clockify', clockifyScreen, () => isAdmin() && data.clockify !== undefined],
   notify: ['Notifications', notifyScreen, () => isAdmin() && data.notify !== undefined],
   hubspot: ['HubSpot', hubspotScreen, () => isAdmin() && data.hubspot !== undefined],
   audit: ['Audit log', audit, isAdmin] };
 
-const SECTION = { dashboard: 'Analyze', reports: 'Analyze', retainers: 'Analyze', clientreport: 'Analyze', approvals: 'Manage', projects: 'Manage', team: 'Manage', clients: 'Manage', tags: 'Manage',
+const SECTION = { dashboard: 'Analyze', reports: 'Analyze', retainers: 'Analyze', clientreport: 'Analyze', approvals: 'Manage', planning: 'Manage', projects: 'Manage', team: 'Manage', clients: 'Manage', tags: 'Manage',
   importer: 'Settings', clockify: 'Settings', notify: 'Settings', hubspot: 'Settings', audit: 'Settings' };
 // Simple line icons (16x16), drawn for this app.
 const svg = body => `<svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round">${body}</svg>`;
@@ -1926,6 +2045,7 @@ const ICONS = {
   clientreport: svg('<path d="M3.5 1.8h6l3 3v9.4h-9z"/><path d="M9.5 1.8v3h3"/><path d="M5.5 12V10M8 12V8M10.5 12V9.5"/>'),
   approvals: svg('<rect x="2.5" y="2" width="9" height="12" rx="1"/><path d="M5 5.5h4M5 8h3"/><circle cx="11.5" cy="11.5" r="2.5"/><path d="M10.4 11.5l.8.8 1.4-1.5"/>'),
   projects: svg('<path d="M3.5 1.8h6l3 3v9.4h-9z"/><path d="M9.5 1.8v3h3M5.5 8h5M5.5 10.5h5"/>'),
+  planning: svg('<rect x="2" y="3" width="12" height="11" rx="1"/><path d="M2 6.5h12M5 1.8v2.4M11 1.8v2.4"/><path d="M4.5 9h4M4.5 11.5h7"/>'),
   team: svg('<circle cx="6" cy="5.5" r="2.3"/><path d="M1.8 13.5c.4-2.4 2.1-3.7 4.2-3.7s3.8 1.3 4.2 3.7"/><circle cx="11.3" cy="6" r="1.8"/><path d="M11.5 9.6c1.5.1 2.5 1.2 2.8 3"/>'),
   clients: svg('<circle cx="8" cy="8" r="6.2"/><circle cx="8" cy="6.5" r="2.2"/><path d="M4.2 12.6c.8-1.6 2.2-2.4 3.8-2.4s3 .8 3.8 2.4"/>'),
   tags: svg('<path d="M2 3v4.5l6.5 6.5 5-5L7 2.5H2.5z"/><circle cx="5" cy="5.5" r="1"/>'),

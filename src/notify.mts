@@ -3,6 +3,7 @@
 // The Slack address and the Resend key are kept in the database and never sent back to the browser.
 import { addDays, Fail, reminders, utilization, weekOf, type Db } from "./core.mts";
 import { buildReport, previousMonth } from "./reports.mts";
+import { offHours } from "./planning.mts";
 
 export const KINDS = ["log", "submit", "decided", "retainer", "timer"] as const;
 const DEFAULTS: any = {
@@ -348,8 +349,9 @@ export async function run(db: Db, at = Date.now()) {
       const who = people.filter((x) => rule.everyone || rule.users.includes(x.id) || inGroups.has(x.id));
       const done = new Map((await db.rows(`select user_id, sum("end"-start)::float8 s from entries where "end" is not null and day between ? and ? group by user_id`,
         from, to)).map((x) => [x.user_id, x.s]));
+      const off = await offHours(db, from, to); // time off lowers what each person is expected to track
       const hits = who.map((x) => {
-        const limit = rule.amount === "capacity" ? (u.weekly[x.id] ?? u.hours) * share : rule.amount;
+        const limit = Math.max(0, (rule.amount === "capacity" ? (u.weekly[x.id] ?? u.hours) * share : rule.amount) - (off.get(x.id) || 0));
         const got = (done.get(x.id) || 0) / 3600;
         return { ...x, limit, got };
       }).filter((x) => x.limit > 0 && (rule.compare === "less" ? x.got < x.limit : x.got > x.limit));
