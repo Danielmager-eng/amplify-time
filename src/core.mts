@@ -5,6 +5,7 @@ import pg from "pg";
 import * as clock from "./clockify.mts";
 import * as hub from "./hubspot.mts";
 import * as notify from "./notify.mts";
+import * as reports from "./reports.mts";
 
 pg.types.setTypeParser(20, Number); // bigint columns (clock times) come back as numbers
 
@@ -923,6 +924,38 @@ async function api(db: Db, user: any, method: string, parts: string[], q: any, b
     return {};
   }
   // Client logos: anyone may see the logos of clients they can see; only owners and admins change them.
+  // Monthly client reports by email (see reports.mts): admins set them up, preview them and send them
+  if (route === "GET reportschedules") {
+    needAdmin(user);
+    return reports.schedules(db);
+  }
+  if (route === "PUT reportschedules" && ident) {
+    needAdmin(user);
+    await reports.saveSchedule(db, user, ident, body);
+    const name = (await db.one("select name from clients where id=?", ident)).name;
+    await log(db, user, `Changed the monthly report for client ${name}`);
+    return (await reports.schedules(db)).find((s) => s.client_id === ident);
+  }
+  if (route === "GET reportpreview" && ident) {
+    needAdmin(user);
+    const s = await db.one("select * from client_report_schedules where client_id=?", ident);
+    const r = await reports.buildReport(db, ident, reports.validMonth(q.month),
+      { entries: !!(s?.entries ?? 1), names: !!(s?.names ?? 1), amounts: !!s?.amounts && !!user.can_rates });
+    // the preview shows the logo from the database; the email carries it as an attached picture
+    const logo = (await db.one("select data from client_logos where client_id=?", ident))?.data;
+    return { subject: r.subject, html: logo ? r.html.replace('src="cid:clientlogo"', `src="${logo}"`) : r.html };
+  }
+  if (route === "POST reportsend" && ident) {
+    needAdmin(user);
+    const month = reports.validMonth(body.month);
+    const s = await db.one("select amounts from client_report_schedules where client_id=?", ident);
+    if (s?.amounts && !user.can_rates) throw new Fail(403, "This report has amounts: only someone with rate access can send it.");
+    const out = await notify.sendClientReport(db, ident, month, body.to === "me" ? user.email : undefined);
+    if (out.problems.length) throw new Fail(502, out.problems[0]);
+    const name = (await db.one("select name from clients where id=?", ident)).name;
+    await log(db, user, `Sent the ${month} report for client ${name} to ${out.to.length} address${out.to.length === 1 ? "" : "es"}`);
+    return { to: out.to };
+  }
   if (route === "GET logos") {
     if (isAdmin(user)) return db.rows("select client_id, data from client_logos");
     const seen = [...new Set((await visibleProjects(db, user)).map((p: any) => p.client_id))];

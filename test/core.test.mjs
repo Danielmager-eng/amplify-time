@@ -289,7 +289,7 @@ test("audit log", async () => {
   const found = (await call(AVI, "GET", "audit"))[1];
   assert.deepEqual(found.map((a) => [a.who, a.about, a.what.split(":")[0]]), [
     [AVI, RUTH, "Deleted entry"], [CALEB, JAMES, "Changed person"], [CALEB, RUTH, "Changed rates"], [AVI, RUTH, "Edited entry"]]);
-  assert.ok(found[3].what.includes('00:20:00 · "work"  →  '));
+  assert.ok(found[3].what.includes('00:20:00 · "work"  →  '), found[3].what);
   assert.ok(found[3].what.includes('00:30:00 · "longer"'));
   assert.ok(!/987|654/.test(JSON.stringify(found))); // no rates in the log
   assert.equal(await status(RUTH, "GET", "audit"), 403);
@@ -859,6 +859,70 @@ test("approvals: weekly totals follow who may see them, and reminders go to the 
     await call(DANIEL, "PUT", `groups/${group}`, { user_ids: [ids[RUTH]], manager_ids: [ids[JAMES]] });
     await call(DANIEL, "POST", "remind", { kind: "approve", user_ids: [ids[RUTH]], weeks: [week] });
     assert.deepEqual(mail.slice(1).map((m) => m.to[0]), [emails[JAMES]]);
+  } finally {
+    outbox.fetch = real;
+  }
+});
+
+test("monthly client reports: admins set them up, amounts stay with rate access, and the 1st sends last month once", async () => {
+  const { outbox, run } = await import("../src/notify.mts");
+  const { Db } = await import("../src/core.mts");
+  const real = outbox.fetch, mail = []; outbox.gap = 0;
+  outbox.fetch = async (url, init) => { if (url.includes("resend")) mail.push(JSON.parse(init.body)); return Response.json({}); };
+  try {
+    const boot = (await call(CALEB, "GET", "bootstrap"))[1];
+    const client = boot.projects.find((p) => p.id === project).client_id;
+    const thisMonth = new Date().toISOString().slice(0, 7);
+    const lastMonth = new Date(Date.UTC(+thisMonth.slice(0, 4), +thisMonth.slice(5, 7) - 2, 15)).toISOString().slice(0, 7);
+    // two hours of Ruth's time last month, at $100 an hour
+    await call(CALEB, "PUT", `rates/${ids[RUTH]}`, { billable: 100, cost: 40, from: "all" });
+    const start = Date.parse(`${lastMonth}-10T14:00:00Z`) / 1000;
+    const { rows: [e] } = await pool.query(`insert into entries(user_id,description,project_id,billable,start,"end",tz,day,area)
+      values($1,'Workflow <cleanup>',$2,1,$3,$4,0,$5,'Marketing Ops') returning id`, [ids[RUTH], project, start, start + 7200, `${lastMonth}-10`]);
+    await pool.query("insert into entry_tags values($1,$2)", [e.id, tag]);
+
+    // only admins; addresses are checked; amounts only by someone with rate access
+    assert.equal(await status(RUTH, "GET", "reportschedules"), 403);
+    assert.equal(await status(AVI, "PUT", `reportschedules/${client}`, { recipients: "not-an-address" }), 400);
+    assert.equal(await status(AVI, "PUT", `reportschedules/${client}`, { active: true, review: false, recipients: "" }), 400);
+    assert.equal(await status(AVI, "PUT", `reportschedules/${client}`, { active: true, review: false, recipients: "Pat@Client.com, lee@client.com" }), 200);
+    assert.equal(await status(AVI, "PUT", `reportschedules/${client}`, { amounts: true }), 403); // Avi has no rate access
+    let [, s] = await call(CALEB, "PUT", `reportschedules/${client}`, { amounts: true });
+    assert.deepEqual([s.active, s.review, s.amounts, s.recipients], [1, 0, 1, ["pat@client.com", "lee@client.com"]]);
+
+    // the preview: the client's month, text made safe, amounts only for rate access
+    let [, p] = await call(CALEB, "GET", `reportpreview/${client}?month=${lastMonth}`);
+    assert.match(p.html, /Workflow &lt;cleanup&gt;/);
+    assert.match(p.html, /Marketing Ops/);
+    assert.match(p.html, /\$200\.00/);
+    [, p] = await call(AVI, "GET", `reportpreview/${client}?month=${lastMonth}`);
+    assert.doesNotMatch(p.html, /\$200\.00/);
+    assert.equal(await status(AVI, "POST", `reportsend/${client}`, { month: lastMonth, to: "me" }), 403); // it has amounts
+    assert.equal(await status(CALEB, "GET", `reportpreview/${client}?month=2026-13`), 400);
+
+    // email is not set up yet: the 1st passes without marking anything, so the report still goes once it is
+    const db = new Db(pool);
+    const first = Date.parse(`${thisMonth}-01T15:00:00Z`); // 10am in New York
+    await run(db, first);
+    assert.equal(mail.length, 0);
+    await pool.query(`insert into settings(key,value) values('notify_resend','re_test'), ('notify','{"from":"time@amplifyops.io"}')`);
+    const r = await run(new Db(pool), first);
+    assert.equal(r.sent["client report"], 2);
+    assert.deepEqual(mail.map((m) => m.to[0]).sort(), ["lee@client.com", "pat@client.com"]);
+    assert.match(mail[0].subject, /time report for/);
+    assert.match(mail[0].html, /2\.00/);
+    await run(new Db(pool), first + 3600e3); // an hour later: not again
+    assert.equal(mail.length, 2);
+
+    // review mode: the copy goes to admins with rate access only (amounts are on), marked for review
+    mail.length = 0;
+    await call(CALEB, "PUT", `reportschedules/${client}`, { review: true });
+    const [code, sent] = await call(CALEB, "POST", `reportsend/${client}`, { month: lastMonth });
+    assert.equal(code, 200);
+    const admins = (await pool.query("select email from users where active=1 and role<>'member' and can_rates=1")).rows.map((u) => u.email).sort();
+    assert.deepEqual(sent.to.sort(), admins);
+    assert.match(mail[0].subject, /^\[For review\]/);
+    assert.match(mail[0].html, /forward this to pat@client\.com, lee@client\.com/);
   } finally {
     outbox.fetch = real;
   }

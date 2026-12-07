@@ -55,6 +55,10 @@ entries as gone in one run, nothing is removed and the Clockify screen says so.
   forecast, with a breakdown by person, Delivery Area, Requester and tag. Fixed-budget SoWs are listed below.
 - **Client report.** One client's month (hours by project against allocation, Delivery Area, Requester, tags and
   an optional entry list), branded, ready for "Print / save as PDF".
+- **Monthly client report emails.** On the Client report screen an admin sets each client's email addresses and
+  turns the monthly email on. At 9am on the 1st, last month's report goes out through the Resend email set up on the
+  Notifications screen: straight to the client, or to the admins to check and forward. Preview, "Email it to me" and
+  "Send now" work for any month. Amounts are added or sent only by someone with rate access. Code: `src/reports.mts`.
 - **IDs.** Every person, client, project, task, tag, group and entry has a permanent ID. Exports carry the IDs after
   Clockify's columns, and Export > "IDs and names" lists every ID with its name.
 - **Client logos.** Add one per client on the Clients screen (PNG, JPG, WebP, GIF or SVG, under 300 KB; pictures
@@ -71,8 +75,8 @@ entries as gone in one run, nothing is removed and the Clockify screen says so.
 - **Approvals.** Pending, Unsubmitted and Archive tabs, grouped by week (or by person), with tick boxes for bulk
   approve, reject or withdraw, a click-through to each week's entries, and "Remind to approve" / "Remind to submit".
 
-Rates over time, the ID columns in exports, logos, utilization, group managers, reminders and templates are in the
-Netlify build only.
+Rates over time, the ID columns in exports, logos, utilization, group managers, reminders, templates and client
+report emails are in the Netlify build only.
 
 ## Notifications (Netlify build only)
 
@@ -100,5 +104,4 @@ to the browser. The environment variables `CLOCKIFY_API_KEY`, `CLOCKIFY_WORKSPAC
 - `py server.py` (http://localhost:8765) still runs the original Python build with its own `time.db`.
 
 ## Not built yet
-- Scheduled reports
 - Renaming or removing tasks and groups

@@ -490,3 +490,11 @@ button.outline.small{height:26px;font-size:11px;text-transform:none;border-color
 .divider{display:flex;align-items:center;gap:12px;margin:6px 0}
 .divider::before,.divider::after{content:"";flex:1;border-top:1px solid #dde4e8}
 .apvrow .link.strong{color:#333;font-weight:400;text-decoration:none}.apvrow .link.strong:hover{color:#03a9f4}
+/* monthly client report email */
+.schedcard{max-width:900px;margin:0 auto 14px;display:flex;flex-direction:column;gap:10px}
+.schedhead,.schedrow{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+.schedrow>label:first-child{min-width:150px;color:#546E7A;font-size:13px}
+.schedrow .grow{flex:1;min-width:220px}
+.schedrow select{width:auto}
+.modal:has(.crpreview){width:min(760px,95vw)}
+.crpreview{width:100%;height:70vh;border:0;background:#F4F5F7}

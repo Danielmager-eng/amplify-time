@@ -2,6 +2,7 @@
 // on, where each goes, and when. Nothing here may ever stop the action that caused it: failures are only reported.
 // The Slack address and the Resend key are kept in the database and never sent back to the browser.
 import { addDays, Fail, reminders, utilization, weekOf, type Db } from "./core.mts";
+import { buildReport, previousMonth } from "./reports.mts";
 
 export const KINDS = ["log", "submit", "decided", "retainer", "timer"] as const;
 const DEFAULTS: any = {
@@ -116,6 +117,49 @@ async function send(db: Db, where: { slack: boolean; email: boolean }, people: P
     }
   }
   return problems;
+}
+
+/** One HTML email (a client report) to each address, through Resend. Returns problems, never throws. */
+export async function emailHtml(db: Db, to: string[], mail: { subject: string; html: string; text: string; attachments: any[] }): Promise<string[]> {
+  const { resend, c } = await channelsOf(db);
+  if (!resend) return ["Email is not set up: add a Resend key on the Notifications screen."];
+  if (!c.from) return ["Email is switched on but no From address is set."];
+  const problems: string[] = [];
+  for (const address of to) {
+    const wait = lastEmail + outbox.gap - Date.now();
+    if (wait > 0) await new Promise((r) => setTimeout(r, wait));
+    lastEmail = Date.now();
+    try {
+      const res = await outbox.fetch("https://api.resend.com/emails", { method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${resend}` },
+        body: JSON.stringify({ from: c.from, to: [address], subject: mail.subject, html: mail.html, text: mail.text,
+          ...(mail.attachments.length ? { attachments: mail.attachments } : {}) }),
+        signal: AbortSignal.timeout(15_000) });
+      if (!res.ok) problems.push(`Resend refused (${res.status}): ${(await res.text()).slice(0, 200)}`);
+    } catch {
+      problems.push("Could not reach Resend.");
+    }
+  }
+  return problems;
+}
+
+/** Sends one client's report for a month: to its recipients, or to the admins to check and forward.
+ *  `only` sends it to that one address instead (a test). */
+export async function sendClientReport(db: Db, clientId: number, month: string, only?: string) {
+  const s = await db.one("select * from client_report_schedules where client_id=?", clientId);
+  const o = { entries: !!(s?.entries ?? 1), names: !!(s?.names ?? 1), amounts: !!s?.amounts };
+  const report = await buildReport(db, clientId, month, o);
+  const recipients = s?.recipients ? s.recipients.split(",") : [];
+  let to: string[], mail = report;
+  if (only) to = [only];
+  else if (s?.review || !recipients.length) {
+    // with amounts on, only admins who may see rates get the copy to check
+    to = (await db.rows("select email from users where active=1 and role<>'member' and (?::boolean or can_rates=1)", !o.amounts)).map((u) => u.email);
+    const note = recipients.length ? `For review: forward this to ${recipients.join(", ")} when it looks right.` : "For review: no client email address is set yet.";
+    mail = { ...report, subject: `[For review] ${report.subject}`, text: `${note}\n\n${report.text}`,
+      html: report.html.replace(/(<body[^>]*>)/, `$1<div style="max-width:680px;margin:0 auto 12px;padding:10px 14px;background:#FFF8E1;border-left:4px solid #FFC107;font-size:13px">${note.replace(/&/g, "&amp;").replace(/</g, "&lt;")}</div>`) };
+  } else to = recipients;
+  return { to, problems: await emailHtml(db, to, mail) };
 }
 
 /** A test message to the admin who asked, on every channel that has been set up, whatever is switched on. */
@@ -334,6 +378,18 @@ export async function run(db: Db, at = Date.now()) {
     }
     const live = new Set(rules.map((x) => String(x.id)));
     for (const id of Object.keys(sent.reminders)) if (!live.has(id)) delete sent.reminders[id];
+  }
+
+  // Client reports (Client report screen > Schedule): last month's, from 9am on the 1st.
+  const mailReady = await channelsOf(db).then((x) => !!(x.resend && x.c.from)); // until email works, nothing is marked as sent
+  if (p.day === "01" && hour >= 9 && mailReady) {
+    const last = previousMonth(month);
+    for (const s of await db.rows("select client_id from client_report_schedules where active=1 and last_month is distinct from ?", last)) {
+      // marked first, as with every notice: a run that stops halfway never sends a report twice
+      await db.run("update client_report_schedules set last_month=? where client_id=?", last, s.client_id);
+      const out = await sendClientReport(db, s.client_id, last);
+      note("client report", out.to.length, out.problems);
+    }
   }
 
   result.problems = [...new Set(result.problems)].slice(0, 10);

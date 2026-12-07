@@ -1818,6 +1818,7 @@ async function clientReport() {
     el('span', { className: 'spacer' }),
     button('Print / save as PDF', () => window.print(), 'primary'));
   if (!client) return [controls, card(el('div', { className: 'note' }, 'No clients with projects yet.'))];
+  const schedule = isAdmin() ? await scheduleCard(client) : null;
 
   for (const e of entries) e.tagnames = e.tags.join(', ');
   const byProject = groupBy(entries, e => e.project_id).map(([id, list]) => ({ p: data.projects.find(x => x.id === id), list }))
@@ -1862,7 +1863,41 @@ async function clientReport() {
           crep.names ? el('td', {}, e.user) : null, el('td', {}, e.description || '(no description)'), el('td', {}, e.project || ''), el('td', { className: 'num' }, hrs(e.seconds)))))) : null,
       !entries.length ? el('p', { className: 'muted' }, 'No time was logged for this client this month.') : null,
       el('div', { className: 'crfoot' }, `Prepared by AmplifyOps on ${new Date().toLocaleDateString('en-US', { month: 'long', day: 'numeric', year: 'numeric' })}`)));
-  return [controls, doc];
+  return [controls, schedule, doc, crep.preview ? modal(crep.preview.subject, () => { crep.preview = null; return render(); },
+    el('iframe', { className: 'crpreview', srcdoc: crep.preview.html, title: 'Email preview' })) : null];
+}
+
+// The monthly email for one client: who gets it, what it includes, and a preview or a send right now.
+async function scheduleCard(client) {
+  let all;
+  try { all = await api('GET', 'reportschedules'); } catch { return null; } // the Python build has no scheduled reports
+  const s = all.find(x => x.client_id === client.id) || { active: 0, recipients: [], review: 1, entries: 1, names: 1, amounts: 0, last_month: null };
+  const save = async change => { await api('PUT', `reportschedules/${client.id}`, { ...change }); return render(); };
+  const draft = { recipients: s.recipients.join(', ') };
+  return el('div', { className: 'card schedcard noprint' },
+    el('div', { className: 'schedhead' }, el('strong', {}, 'Monthly email'),
+      check('Send on the 1st of each month', s.active, v => save({ active: v })),
+      el('span', { className: 'spacer' }),
+      s.last_month ? el('span', { className: 'muted small' }, `Last sent automatically: ${monthName(s.last_month)}`) : null),
+    el('div', { className: 'schedrow' },
+      el('label', {}, 'Client email addresses'),
+      input(draft.recipients, v => { draft.recipients = v; }, { placeholder: 'name@client.com, other@client.com', className: 'grow',
+        onchange: guard(() => save({ recipients: draft.recipients })) }),
+      select([['1', 'Send to the admins to check and forward'], ['0', 'Send straight to the client']], String(s.review ? 1 : 0), v => save({ review: v === '1' }))),
+    el('div', { className: 'schedrow' }, el('label', {}, 'Includes'),
+      check('Entry list', s.entries, v => save({ entries: v })),
+      check('Team member names', s.names, v => save({ names: v })),
+      data.me.can_rates ? check('Amounts', s.amounts, v => save({ amounts: v })) : (s.amounts ? el('span', { className: 'muted small' }, 'Amounts (set by someone with rate access)') : null),
+      el('span', { className: 'spacer' }),
+      button(`Preview ${monthName(crep.month)}`, async () => { crep.preview = await api('GET', `reportpreview/${client.id}?month=${crep.month}`); return render(); }, 'outline'),
+      button('Email it to me', async () => { await api('POST', `reportsend/${client.id}`, { month: crep.month, to: 'me' }); say(`Sent the ${monthName(crep.month)} report to ${data.me.email}.`, true); }, 'outline'),
+      button('Send now', async () => {
+        const where = s.review || !s.recipients.length ? 'the admins, to check and forward' : s.recipients.join(', ');
+        if (!confirm(`Send the ${monthName(crep.month)} report for ${client.name} to ${where}?`)) return;
+        const out = await api('POST', `reportsend/${client.id}`, { month: crep.month });
+        say(`Sent to ${out.to.length} address${out.to.length === 1 ? '' : 'es'}.`, true);
+      }, 'primary')),
+    el('div', { className: 'note' }, 'On the 1st at 9am (the Notifications screen’s timezone) last month’s report goes out by the email set up there. The month shown above is what Preview and Send now use.'));
 }
 
 const span12 = e => e.end ?`${clock12(new Date(e.start * 1000))} - ${clock12(new Date(e.end * 1000))}` : 'running';
