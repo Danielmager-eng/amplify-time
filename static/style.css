@@ -581,3 +581,9 @@ th.offday,td.offday{background:repeating-linear-gradient(135deg,#f4f6f8 0 6px,#e
   .card{border-radius:4px}
   table{font-size:12px}
 }
+/* Clockify screen: the switch-over checklist */
+.checklist{display:flex;flex-direction:column;gap:2px;padding:4px 16px 8px}
+.checkitem{display:flex;gap:10px;align-items:flex-start;padding:6px 0;border-top:1px solid #eef1f3}
+.checkitem:first-child{border-top:0}
+.checkmark{flex:none;width:20px;height:20px;border-radius:50%;display:inline-flex;align-items:center;justify-content:center;font-size:12px;font-weight:700;background:#FFF3CD;color:#8D6E00}
+.checkitem.ok .checkmark{background:#E0F7FA;color:#00838F}

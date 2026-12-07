@@ -221,12 +221,11 @@ async function entryText(db: Db, e: any) {
     + `${e.billable ? "" : " · non-billable"} · "${e.description.slice(0, 80)}"`;
 }
 
-// While Clockify is connected it is the master: an entry that came from it is changed there, never here,
-// or the next sync would quietly undo the change.
+// While Clockify is the master, an entry that came from it is changed there, never here, or the next sync would
+// quietly undo the change. After the switch to Amplify Time, every entry can be changed here.
 async function clockifyLocked(db: Db, entry: any) {
   if (!entry?.clockify_id) return;
-  await clock.load(db);
-  if (clock.clockify.key()) {
+  if (await clock.clockifyIsMaster(db)) {
     throw new Fail(409, "This entry comes from Clockify, which is the master for now. Change it in Clockify; it updates here within the hour.");
   }
 }
@@ -431,8 +430,7 @@ async function changeWeek(db: Db, user: any, body: any) {
   const week = weekOf(validDay(body.week));
   const target = int(body.user_id || user.id);
   const status = (await db.one("select status from weeks where user_id=? and week=?", target, week))?.status ?? "open";
-  await clock.load(db);
-  if (clock.clockify.key()) { // while Clockify is the master, its approvals are copied here every hour
+  if (await clock.clockifyIsMaster(db)) { // while Clockify is the master, its approvals are copied here every hour
     throw new Fail(409, "Approvals happen in Clockify for now. Submit and approve there; the status shows here within the hour.");
   }
   let next: string;
@@ -805,7 +803,7 @@ async function bootstrap(db: Db, user: any) {
     clockify: true, // these two screens exist in this build; each one says whether it is connected
     hubspot: true,
     notify: true, // these screens exist in this build; each says whether it is connected
-    clockify_master: (await clock.load(db), clock.clockify.key() !== ""), // entries from Clockify are read-only here
+    clockify_master: await clock.clockifyIsMaster(db), // until the switch, entries from Clockify are read-only here
   };
   let tracked = managed; // projects whose total hours this person may see
   if (isAdmin(user)) {
@@ -880,6 +878,7 @@ async function api(db: Db, user: any, method: string, parts: string[], q: any, b
     await clockifyLocked(db, e);
     await checkOpen(db, user, e.user_id, e.day, undefined, e.end === null);
     await db.run("delete from entries where id=?", ident);
+    await clock.forget(db, e.clockify_id); // after the switch, deleted in Clockify too at the next copy
     if (e.end) await log(db, user, `Deleted entry: ${await entryText(db, e)}`, e.user_id);
     return {};
   }
@@ -1101,11 +1100,22 @@ async function api(db: Db, user: any, method: string, parts: string[], q: any, b
       await log(db, user, has(body, "key") ? (body.key ? "Saved a Clockify API key" : "Removed the Clockify API key") : "Chose the Clockify workspace");
       return {}; // the key itself is never written to the log or sent back
     }
+    if (route === "PUT clockify" && has(body, "mode")) { // the switch: who is the master
+      const r = await clock.setMode(db, body.mode, !!body.force);
+      await log(db, user, r.mode === "app" ? "Made Amplify Time the master; Clockify is now kept as a copy" : "Went back to Clockify as the master");
+      return r;
+    }
     if (route === "PUT clockify") return clock.setPush(db, body.push);
+    if (route === "POST clockify" && body.check) return clock.compareCheck(db, body.days); // side-by-side check, changes nothing
     if (route === "POST clockify" && body.remove_extra) { // entries here that the last sync found nowhere in Clockify
       const n = await clock.removeExtra(db);
       await log(db, user, `Removed ${n} entries that are not in Clockify`);
       return { removed: n };
+    }
+    if (route === "POST clockify" && (await clock.mode(db)) === "app") {
+      const r = await clock.mirror(db, body.days);
+      await log(db, user, `Copy to Clockify: ${r.sent} sent, ${r.updated} updated, ${r.removed} deleted, ${r.pulled} brought in`);
+      return r;
     }
     if (route === "POST clockify") {
       const r = await clock.sync(db, body.days, !!body.push);
@@ -1204,6 +1214,7 @@ export async function handleRequest(pool: any, req: Request, email: string | nul
     const db = new Db(client);
     const user = await db.one("select * from users where lower(email)=? and active=1", email.toLowerCase());
     if (!user) throw new Fail(403, "This Google account is not on the team. Ask an admin to add you.", "not_member");
+    if (!user.last_seen || user.last_seen < now() - 3600) await db.run("update users set last_seen=? where id=?", now(), user.id); // for the switch-over checklist
 
     const span = ["from", "to"].map((k) => String(q[k] ?? "").replace(/[^\d-]/g, "").slice(0, 10)).join("_");
     let response: Response;

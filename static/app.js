@@ -1467,6 +1467,7 @@ function keyBox(c, name, path, steps) {
 
 // Two-way sync with Clockify while the team uses both. Only in the hosted build.
 let syncDays = '45';
+let clockCheck = null; // the last side-by-side check run on the Clockify screen (kept until the page reloads)
 async function clockifyScreen() {
   const c = await api('GET', 'clockify');
   const box = keyBox(c, 'Clockify', 'clockify', ['In Clockify, signed in as a workspace admin, click your picture, then Preferences, then Advanced.',
@@ -1483,49 +1484,128 @@ async function clockifyScreen() {
     await refresh();
     say(r.error ? `Stopped early: ${r.error}` : `Brought in ${r.pulled}, matched ${r.matched}, updated ${r.updated}, removed ${r.removed}, sent ${r.sent}.`, !r.error);
   };
-  const l = c.last;
-  return [card(
-    el('div', { className: 'bar' }, el('b', {}, 'Clockify'), el('span', { className: 'pill' }, 'Connected'),
-      el('span', { className: 'muted' }, `${c.linked} entries here are matched to Clockify.`)),
-    el('div', { className: 'bar' }, 'Look back',
-      select([['7', '7 days'], ['45', '45 days'], ['120', '120 days'], ['400', 'A year']], syncDays, v => { syncDays = v; }),
-      button('Match Clockify now', run(false), 'primary'),
-      button(l?.waiting ? `Also send ${l.waiting} entries to Clockify` : 'Also send new entries to Clockify', run(true))),
-    el('div', { className: 'bar' }, check('Every hour, also send new entries made here to Clockify', c.push, async v => {
-      await api('PUT', 'clockify', { push: v });
-      await refresh();
-    })),
-    el('div', { className: 'note' },
-      l ? el('div', {}, `Last sync ${when(l.at)} (${l.days} days back): ${l.pulled} brought in, ${l.matched} matched to entries already here, ${l.updated ?? 0} updated, ${l.removed ?? 0} removed, ${l.sent} sent to Clockify, ${l.waiting} here not in Clockify.`) : el('div', {}, 'No sync yet. Start with “Match Clockify now”: it changes nothing in Clockify.'),
-      l?.error ? el('div', { className: 'warn' }, `Stopped early: ${l.error}`) : null,
-      l?.approvals ? (l.approvals.error ? el('div', { className: 'warn' }, `Approvals not copied: ${l.approvals.error}`)
-        : el('div', {}, `Approvals from Clockify: ${l.approvals.pending} pending, ${l.approvals.approved} approved, ${l.approvals.rejected} rejected; ${l.approvals.changed} week${l.approvals.changed === 1 ? '' : 's'} updated here.`)) : null,
-      l ? Object.entries(l.skipped).map(([why, n]) => el('div', {}, `Skipped ${n}: ${why}`)) : null,
-      el('div', {}, 'For now Clockify is the master. Every hour, entries from the last 60 days are made to match it one for one: new ones are brought in, edited ones are updated here, and ones deleted in Clockify are removed here, including in approved weeks. Each entry is tracked by its unique Clockify id, so nothing is copied twice.'),
-      el('div', {}, 'A change made here to an entry that came from Clockify is overwritten at the next sync, so make edits in Clockify. Entries made only here are left alone, and go to Clockify only if you send them (at most 40 per run).'))),
-    l?.compare?.length ? (() => { // each person's hours per week, here and in Clockify, from the last sync
-      const bad = l.compare.filter(w => w.off.length);
-      const sign = s => (s > 0 ? '+' : '−') + duration(Math.abs(s));
-      return card(
-        el('div', { className: 'bar head' }, 'Match check', el('span', { className: 'spacer' }),
-          el('span', { className: bad.length ? 'pill over' : 'pill' }, bad.length ? `${bad.length} of ${l.compare.length} weeks differ` : `All ${l.compare.length} weeks match`)),
-        table(['Week of', 'Here', 'Clockify', 'Difference', 'Who differs'], l.compare.map(w => [w.week, duration(w.here), duration(w.theirs),
-          w.off.length ? el('b', { style: 'color:#c62828' }, sign(w.here - w.theirs)) : el('span', { className: 'muted' }, 'matches'),
-          w.off.map(p => `${p.name} ${sign(p.diff)}`).join(' · ')])),
-        el('div', { className: 'note' }, 'Hours per person per week, here and in Clockify, at the last sync (whole weeks only). More time here usually means an entry Clockify does not have (see the list below); less means one was skipped (see “Skipped” above).'));
-    })() : null,
-    c.extra.length ? card(
-      el('div', { className: 'bar head' }, `${c.extra.length} entries here are not in Clockify`, el('span', { className: 'spacer' }),
-        button(`Remove these ${c.extra.length}`, async () => {
-          if (!confirm(`Delete these ${c.extra.length} entries from Amplify Time? Clockify is not changed.`)) return;
-          const r = await api('POST', 'clockify', { remove_extra: true });
+  const appMaster = c.mode === 'app';
+  // ---- moving off Clockify: the checklist, the side-by-side check and the switch ----
+  const runCheck = async () => {
+    clockCheck = await api('POST', 'clockify', { check: true, days: 30 });
+    await refresh();
+    const off = clockCheck.different + clockCheck.only_there + clockCheck.only_here;
+    say(off ? `${off} entr${off === 1 ? 'y differs' : 'ies differ'}: see the side-by-side check.` : `All ${clockCheck.same} entries match.`, !off);
+  };
+  const toApp = async () => {
+    const open = c.checklist.filter(i => !i.ok);
+    if (!confirm((open.length ? `${open.length} item${open.length === 1 ? ' is' : 's are'} not ticked yet:\n- ${open.map(i => i.text).join('\n- ')}\n\n` : '')
+      + 'From now on people track, edit and approve time here. Every hour, what is made, changed or deleted here is copied to Clockify, so you can go back. Make Amplify Time the master?')) return;
+    await api('PUT', 'clockify', { mode: 'app' });
+    await refresh();
+    say('Amplify Time is now the master. Clockify gets a copy every hour.', true);
+  };
+  const toClockify = async () => {
+    if (!confirm('Go back to Clockify as the master? Everything made, changed or deleted here is sent to Clockify first; after that, people track and approve in Clockify again.')) return;
+    try {
+      await api('PUT', 'clockify', { mode: 'clockify' });
+    } catch (e) {
+      if (!confirm(`${e.message}\n\nGo back anyway?`)) return;
+      await api('PUT', 'clockify', { mode: 'clockify', force: true });
+    }
+    await refresh();
+    say('Clockify is the master again.', true);
+  };
+  const switchCard = card(
+    el('div', { className: 'bar' }, el('b', {}, 'Moving off Clockify'), el('span', { className: 'spacer' }),
+      el('span', { className: appMaster ? 'pill' : 'pill off' }, appMaster ? 'Amplify Time is the master' : 'Clockify is the master')),
+    el('div', { className: 'note' }, appMaster
+      ? `Since ${when(c.switched_at)}, time is tracked, edited and approved here. Every hour, what is made, changed or deleted here is copied to Clockify, and anything someone still adds in Clockify is brought in, so no time is lost. When you no longer need the copy, remove the Clockify key at the bottom of this screen.`
+      : 'For now Clockify is the master. When the list below is ticked, make Amplify Time the master: people then track, edit and approve time here, and Clockify is kept as an hourly copy so you can go back with one click.'),
+    el('div', { className: 'checklist' }, c.checklist.map(i => el('div', { className: 'checkitem' + (i.ok ? ' ok' : '') },
+      el('span', { className: 'checkmark' }, i.ok ? '✓' : '!'), el('div', {}, el('div', {}, i.text), i.detail ? el('div', { className: 'muted small' }, i.detail) : null)))),
+    el('div', { className: 'bar' },
+      button(c.check ? 'Run the side-by-side check again' : 'Run the side-by-side check', runCheck, 'outline'),
+      c.check ? el('span', { className: 'muted small' }, `Last run ${when(c.check.at)}`) : null,
+      el('span', { className: 'spacer' }),
+      appMaster ? button('Go back to Clockify as the master', toClockify, 'outline') : button('Make Amplify Time the master', toApp, 'primary')));
+  const k = clockCheck;
+  const checkCard = k ? (() => {
+    const sign = s => (s > 0 ? '+' : s < 0 ? '−' : '') + duration(Math.abs(s));
+    const diffCell = (here, theirs) => Math.abs(here - theirs) < 60 ? el('span', { className: 'muted' }, 'matches') : el('b', { style: 'color:#c62828' }, sign(here - theirs));
+    const span = e => `${clock12(new Date(e.start * 1000))} - ${clock12(new Date(e.end * 1000))}`;
+    const listOf = (title, rows, withWhat) => rows.length ? [el('div', { className: 'bar head' }, title),
+      table(['Date', 'Time', 'Person', 'Description', 'Project', ...(withWhat ? ['What differs'] : [])],
+        rows.slice(0, 50).map(e => [e.day, span(e), e.person, e.description || '(no description)', e.project, ...(withWhat ? [e.what.join(', ')] : [])])),
+      rows.length > 50 ? el('div', { className: 'note' }, `and ${rows.length - 50} more`) : null] : null;
+    const off = k.different + k.only_there + k.only_here;
+    return card(
+      el('div', { className: 'bar head' }, `Side-by-side check: the last ${k.days} days`, el('span', { className: 'spacer' }),
+        el('span', { className: off ? 'pill over' : 'pill' }, off ? `${off} differ` : `All ${k.same} match`)),
+      el('div', { className: 'note' }, `${k.same} entries are the same in both. ${k.different} differ, ${k.only_there} are only in Clockify, ${k.only_here} are only here.` + ' Run “Match Clockify now” to fix most differences while Clockify is the master; anything left only here is listed below the sync box.'),
+      el('div', { className: 'crgrid' },
+        el('div', {}, el('div', { className: 'bar head' }, 'Per person'), table(['Person', 'Here', 'Clockify', 'Difference'], k.people.map(p => [p.name, duration(p.here), duration(p.theirs), diffCell(p.here, p.theirs)]))),
+        el('div', {}, el('div', { className: 'bar head' }, 'Per project'), table(['Project', 'Here', 'Clockify', 'Difference'], k.projects.map(p => [p.name, duration(p.here), duration(p.theirs), diffCell(p.here, p.theirs)])))),
+      listOf('Entries that differ', k.list.different, true), listOf('Only in Clockify', k.list.only_there), listOf('Only here', k.list.only_here));
+  })() : null;
+  if (appMaster) {
+    const l = c.last?.mode === 'app' ? c.last : null;
+    return [switchCard, checkCard, card(
+      el('div', { className: 'bar' }, el('b', {}, 'Copy to Clockify'), el('span', { className: 'pill' }, 'Every hour'), el('span', { className: 'spacer' }),
+        button('Copy to Clockify now', async () => {
+          const r = await api('POST', 'clockify', { days: 60 });
           await refresh();
-          say(`Removed ${r.removed} entries.`, true);
+          say(r.error ? `Stopped early: ${r.error}` : `Sent ${r.sent} new, updated ${r.updated}, deleted ${r.removed} in Clockify; brought in ${r.pulled}.`, !r.error);
         }, 'primary')),
-      el('div', { className: 'note' }, 'The last sync found these for people who are in Clockify, but Clockify has nothing like them. They are usually old copies from the CSV import of entries later changed or deleted in Clockify. If any was made here on purpose, send it to Clockify instead.'),
-      table(['Date', 'Time', 'User', 'Description', 'Project', 'Duration'], c.extra.map(e => [e.day,
-        `${clock12(new Date(e.start * 1000))} - ${clock12(new Date(e.end * 1000))}`, e.person, e.description, e.project || '', duration(e.end - e.start)]))) : null,
-    box];
+      el('div', { className: 'note' },
+        l ? el('div', {}, `Last copy ${when(l.at)}: ${l.sent} new entries sent, ${l.updated} changed and ${l.removed} deleted in Clockify; ${l.pulled} added in Clockify brought in here. ${l.waiting + l.deleting ? `${l.waiting + l.deleting} still to send.` : 'Nothing waiting.'}`) : el('div', {}, 'No copy yet: it runs within the hour, or click “Copy to Clockify now”.'),
+        l?.error ? el('div', { className: 'warn' }, `Stopped early: ${l.error}`) : null,
+        l ? Object.entries(l.skipped).map(([why, n]) => el('div', { className: 'warn' }, `Not sent (${n}): ${why}. Add it in Clockify, or change the entry here.`)) : null,
+        el('div', {}, 'Entries made here before the switch that Clockify never had are not sent, so old CSV leftovers never land in Clockify.'))),
+      box];
+  }
+  return clockifyMaster();
+
+  function clockifyMaster() {
+    const l = c.last;
+    return [switchCard, checkCard, card(
+      el('div', { className: 'bar' }, el('b', {}, 'Clockify'), el('span', { className: 'pill' }, 'Connected'),
+        el('span', { className: 'muted' }, `${c.linked} entries here are matched to Clockify.`)),
+      el('div', { className: 'bar' }, 'Look back',
+        select([['7', '7 days'], ['45', '45 days'], ['120', '120 days'], ['400', 'A year']], syncDays, v => { syncDays = v; }),
+        button('Match Clockify now', run(false), 'primary'),
+        button(l?.waiting ? `Also send ${l.waiting} entries to Clockify` : 'Also send new entries to Clockify', run(true))),
+      el('div', { className: 'bar' }, check('Every hour, also send new entries made here to Clockify', c.push, async v => {
+        await api('PUT', 'clockify', { push: v });
+        await refresh();
+      })),
+      el('div', { className: 'note' },
+        l ? el('div', {}, `Last sync ${when(l.at)} (${l.days} days back): ${l.pulled} brought in, ${l.matched} matched to entries already here, ${l.updated ?? 0} updated, ${l.removed ?? 0} removed, ${l.sent} sent to Clockify, ${l.waiting} here not in Clockify.`) : el('div', {}, 'No sync yet. Start with “Match Clockify now”: it changes nothing in Clockify.'),
+        l?.error ? el('div', { className: 'warn' }, `Stopped early: ${l.error}`) : null,
+        l?.approvals ? (l.approvals.error ? el('div', { className: 'warn' }, `Approvals not copied: ${l.approvals.error}`)
+          : el('div', {}, `Approvals from Clockify: ${l.approvals.pending} pending, ${l.approvals.approved} approved, ${l.approvals.rejected} rejected; ${l.approvals.changed} week${l.approvals.changed === 1 ? '' : 's'} updated here.`)) : null,
+        l ? Object.entries(l.skipped).map(([why, n]) => el('div', {}, `Skipped ${n}: ${why}`)) : null,
+        el('div', {}, 'For now Clockify is the master. Every hour, entries from the last 60 days are made to match it one for one: new ones are brought in, edited ones are updated here, and ones deleted in Clockify are removed here, including in approved weeks. Each entry is tracked by its unique Clockify id, so nothing is copied twice.'),
+        el('div', {}, 'A change made here to an entry that came from Clockify is overwritten at the next sync, so make edits in Clockify. Entries made only here are left alone, and go to Clockify only if you send them (at most 40 per run).'))),
+      l?.compare?.length ? (() => { // each person's hours per week, here and in Clockify, from the last sync
+        const bad = l.compare.filter(w => w.off.length);
+        const sign = s => (s > 0 ? '+' : '−') + duration(Math.abs(s));
+        return card(
+          el('div', { className: 'bar head' }, 'Match check', el('span', { className: 'spacer' }),
+            el('span', { className: bad.length ? 'pill over' : 'pill' }, bad.length ? `${bad.length} of ${l.compare.length} weeks differ` : `All ${l.compare.length} weeks match`)),
+          table(['Week of', 'Here', 'Clockify', 'Difference', 'Who differs'], l.compare.map(w => [w.week, duration(w.here), duration(w.theirs),
+            w.off.length ? el('b', { style: 'color:#c62828' }, sign(w.here - w.theirs)) : el('span', { className: 'muted' }, 'matches'),
+            w.off.map(p => `${p.name} ${sign(p.diff)}`).join(' · ')])),
+          el('div', { className: 'note' }, 'Hours per person per week, here and in Clockify, at the last sync (whole weeks only). More time here usually means an entry Clockify does not have (see the list below); less means one was skipped (see “Skipped” above).'));
+      })() : null,
+      c.extra.length ? card(
+        el('div', { className: 'bar head' }, `${c.extra.length} entries here are not in Clockify`, el('span', { className: 'spacer' }),
+          button(`Remove these ${c.extra.length}`, async () => {
+            if (!confirm(`Delete these ${c.extra.length} entries from Amplify Time? Clockify is not changed.`)) return;
+            const r = await api('POST', 'clockify', { remove_extra: true });
+            await refresh();
+            say(`Removed ${r.removed} entries.`, true);
+          }, 'primary')),
+        el('div', { className: 'note' }, 'The last sync found these for people who are in Clockify, but Clockify has nothing like them. They are usually old copies from the CSV import of entries later changed or deleted in Clockify. If any was made here on purpose, send it to Clockify instead.'),
+        table(['Date', 'Time', 'User', 'Description', 'Project', 'Duration'], c.extra.map(e => [e.day,
+          `${clock12(new Date(e.start * 1000))} - ${clock12(new Date(e.end * 1000))}`, e.person, e.description, e.project || '', duration(e.end - e.start)]))) : null,
+      box];
+  }
 }
 
 // Links projects to HubSpot Service records and sends each project's hours there. Only in the hosted build.

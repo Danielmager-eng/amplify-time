@@ -999,3 +999,97 @@ test("invoice export: rate access only, billable amount at each person's rate, a
   const row = lines.find((l) => l.includes("Monthly retainer"));
   assert.match(row, /,12\.00,12\.00,1200\.00,10\.00,2\.00,200\.00,/);
 });
+
+test("moving off Clockify: side-by-side check, the switch, the copy to Clockify, and going back", async () => {
+  const { clockify } = await import("../src/clockify.mts");
+  const real = { ...clockify };
+  const boot0 = (await call(RUTH, "GET", "bootstrap"))[1];
+  const projName = boot0.projects[0].name, tagName = boot0.tags[0].name, otherTag = boot0.tags[1].id;
+  const t0 = Math.floor(Date.now() / 1000) - 2 * 86400;
+  const iso = (s) => new Date(s * 1000).toISOString();
+  let next = 1;
+  const store = new Map(); // what Clockify holds for Ruth
+  const put = (id, start, end, description) => store.set(id, { id, description, billable: true, timeInterval: { start: iso(start), end: iso(end) },
+    project: { name: projName }, tags: [{ name: tagName }] });
+  put("c1", t0, t0 + 1800, "kept in both");
+  put("c2", t0 + 3600, t0 + 5400, "to delete later");
+  try {
+    clockify.key = () => "k";
+    clockify.workspace = () => "w1";
+    clockify.fetch = async (url, init) => {
+      const path = url.replace("https://api.clockify.me/api/v1", "");
+      const m = init.method;
+      if (path.startsWith("/workspaces/w1/users")) return Response.json([{ id: "u-ruth", email: emails[RUTH], settings: { timeZone: "UTC" } }]);
+      if (path.startsWith("/workspaces/w1/user/u-ruth/time-entries") && m === "GET") return Response.json([...store.values()]);
+      if (path.startsWith("/workspaces/w1/projects")) return Response.json([{ id: "p1", name: projName }]);
+      if (path.startsWith("/workspaces/w1/tags")) return Response.json([{ id: "t1", name: tagName }]);
+      if (path.startsWith("/workspaces/w1/approval-requests")) return Response.json([]);
+      const body = init.body ? JSON.parse(init.body) : null;
+      const asEntry = (id) => ({ id, description: body.description, billable: body.billable, timeInterval: { start: body.start, end: body.end },
+        project: body.projectId === "p1" ? { name: projName } : null, tags: body.tagIds.map((t) => (t === "t1" ? { name: tagName } : { name: "?" })) });
+      if (path === "/workspaces/w1/user/u-ruth/time-entries" && m === "POST") { const id = `n${next++}`; store.set(id, asEntry(id)); return Response.json({ id }, { status: 201 }); }
+      const one = /^\/workspaces\/w1\/time-entries\/([^?]+)/.exec(path)?.[1];
+      if (one && m === "PUT") { if (!store.has(one)) return Response.json({ message: "no" }, { status: 404 }); store.set(one, asEntry(one)); return Response.json({ id: one }); }
+      if (one && m === "DELETE") { const had = store.delete(one); return had ? Response.json({}) : Response.json({ message: "no" }, { status: 404 }); }
+      if (one) return store.has(one) ? Response.json({ ...store.get(one), userId: "u-ruth" }) : Response.json({ message: "gone" }, { status: 404 });
+      return Response.json({ message: `unexpected ${m} ${path}` }, { status: 404 });
+    };
+    // Clockify is the master: its entries come in, and are locked here
+    const leftover = (await call(RUTH, "POST", "entries", { description: "old CSV leftover", project_id: project, tag_ids: [tag], start: t0 + 9000, end: t0 + 9600, tz: 0 }))[1];
+    await call(AVI, "POST", "clockify", { days: 7 });
+    const linked = async () => (await call(RUTH, "GET", "entries"))[1].filter((e) => e.clockify_id);
+    const [c1, c2] = (await linked()).sort((a, b) => a.start - b.start);
+    assert.equal((await call(RUTH, "GET", "bootstrap"))[1].clockify_master, true);
+    assert.equal(await status(RUTH, "PUT", `entries/${c1.id}`, { ...c1, description: "x" }), 409);
+
+    // the side-by-side check: entry by entry, changes nothing
+    assert.equal(await status(RUTH, "POST", "clockify", { check: true }), 403);
+    let check = (await call(AVI, "POST", "clockify", { check: true, days: 30 }))[1];
+    assert.deepEqual([check.same, check.different, check.only_there, check.only_here], [2, 0, 0, 1]);
+    assert.equal(check.list.only_here[0].description, "old CSV leftover");
+    assert.deepEqual(check.people.map((p) => [p.name, p.theirs, p.here]), [[RUTH, 3600, 4200]]);
+    let list = (await call(AVI, "GET", "clockify"))[1].checklist;
+    assert.equal(list.find((i) => i.key === "match").ok, false);
+    assert.equal(list.find((i) => i.key === "signin").detail.includes(RUTH), false); // Ruth has used the app
+    assert.equal(list.find((i) => i.key === "signin").detail.includes(JAMES), true); // James has not
+    await call(RUTH, "DELETE", `entries/${leftover.id}`);
+    check = (await call(AVI, "POST", "clockify", { check: true, days: 30 }))[1];
+    assert.deepEqual([check.same, check.only_here], [2, 0]);
+    assert.equal((await call(AVI, "GET", "clockify"))[1].checklist.find((i) => i.key === "match").ok, true);
+
+    // the switch: only admins; afterwards everything can be changed here, and approvals happen here
+    const before = (await call(RUTH, "POST", "entries", { description: "made before the switch", project_id: project, tag_ids: [tag], start: t0 + 20000, end: t0 + 20600, tz: 0 }))[1];
+    assert.equal(await status(RUTH, "PUT", "clockify", { mode: "app" }), 403);
+    assert.deepEqual((await call(AVI, "PUT", "clockify", { mode: "app" }))[1], { mode: "app" });
+    assert.equal((await call(AVI, "GET", "clockify"))[1].mode, "app");
+    assert.equal((await call(RUTH, "GET", "bootstrap"))[1].clockify_master, false);
+    assert.equal(await status(RUTH, "PUT", `entries/${c1.id}`, { ...c1, description: "edited here", tag_ids: [tag] }), 200);
+    assert.equal(await status(RUTH, "DELETE", `entries/${c2.id}`), 200);
+    await call(RUTH, "POST", "entries", { description: "made here after", project_id: project, tag_ids: [tag], start: t0 + 30000, end: t0 + 30900, tz: 0 });
+
+    // the copy: the edit, the deletion and the new entry reach Clockify; the entry made before the switch does not
+    let r = (await call(AVI, "POST", "clockify", { days: 7 }))[1];
+    assert.deepEqual([r.updated, r.removed, r.sent, r.pulled, r.waiting, r.error, r.skipped], [1, 1, 1, 0, 0, "", {}]);
+    const there = [...store.values()].map((t) => t.description).sort();
+    assert.deepEqual(there, ["edited here", "made here after"]);
+    assert.equal((await call(RUTH, "GET", "entries"))[1].find((e) => e.id === before.id).clockify_id, null);
+    r = (await call(AVI, "POST", "clockify", { days: 7 }))[1];
+    assert.deepEqual([r.updated, r.removed, r.sent, r.pulled], [0, 0, 0, 0]); // nothing twice
+    // someone still typed into Clockify: it is brought in, not lost
+    put("c9", t0 + 40000, t0 + 40600, "typed in Clockify");
+    r = (await call(AVI, "POST", "clockify", { days: 7 }))[1];
+    assert.deepEqual([r.pulled, r.sent], [1, 0]);
+    assert.ok((await call(RUTH, "GET", "entries"))[1].some((e) => e.description === "typed in Clockify" && e.clockify_id === "c9"));
+
+    // going back: refused while something made here cannot reach Clockify, unless forced
+    await call(RUTH, "POST", "entries", { description: "tag Clockify lacks", project_id: project, tag_ids: [otherTag], start: t0 + 50000, end: t0 + 50600, tz: 0 });
+    const [code, out] = await call(AVI, "PUT", "clockify", { mode: "clockify" });
+    assert.equal(code, 409);
+    assert.match(out.error, /1 change made here could not be sent/);
+    assert.equal((await call(AVI, "GET", "clockify"))[1].mode, "app");
+    assert.deepEqual((await call(AVI, "PUT", "clockify", { mode: "clockify", force: true }))[1].mode, "clockify");
+    assert.equal((await call(RUTH, "GET", "bootstrap"))[1].clockify_master, true);
+  } finally {
+    Object.assign(clockify, real);
+  }
+});

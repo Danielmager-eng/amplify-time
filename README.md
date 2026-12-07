@@ -47,6 +47,20 @@ Safety: an entry here is only treated as a leftover copy of a Clockify entry whe
 length and starts within an hour of it (never for a blank description). If Clockify reports more than 20 linked
 entries as gone in one run, nothing is removed and the Clockify screen says so.
 
+### Moving off Clockify
+
+The top of the Clockify screen has a checklist and the switch:
+
+1. **Checklist.** Entries match (side-by-side check in the last 2 days), everyone has signed in, reminders are on,
+   retainers have monthly hours, everyone with billable time has a rate.
+2. **Side-by-side check.** The last 30 days, entry by entry, with totals per person and per project. Changes nothing.
+3. **Make Amplify Time the master.** From then on people track, edit and approve here. Every hour, entries made,
+   changed or deleted here are copied to Clockify, and anything still added in Clockify is brought in. Entries made
+   here before the switch that Clockify never had are not sent (so old CSV leftovers never reach Clockify).
+4. **Go back.** One click makes Clockify the master again. Everything made here is sent first; if anything cannot
+   be sent (e.g. a tag Clockify lacks), it says so and asks before going back anyway.
+5. **Done.** When the copy is no longer needed, remove the Clockify key on that screen.
+
 ## Rates, retainers and client reports
 
 - **Rates over time.** On the Team screen a new rate applies from a chosen day; earlier time keeps the rate it had.
