@@ -327,6 +327,8 @@ export async function sync(db: Db, days: number, push: boolean) {
     }
     left = (await db.one(`select count(*)::int n from entries where clockify_id is null and "end" is not null and day>=?`, fromDay)).n;
   }
+  // ---- approvals: Clockify's weekly approval requests set each week's status here (Clockify is the master) ----
+  const approvals = await syncApprovals(db, ws, new Map(theirs.map((u: any) => [u.id, mine.get(lower(u.email))])));
   // ---- match check: hours per person per week, here and in Clockify, for whole weeks the sync looked at ----
   const weekOf = (day: string) => { const d = new Date(day + "T12:00:00Z"); d.setUTCDate(d.getUTCDate() - d.getUTCDay()); return d.toISOString().slice(0, 10); };
   const firstWeek = (() => { const w = weekOf(fromDay); return w < fromDay ? new Date(Date.parse(w + "T12:00:00Z") + 7 * 86400e3).toISOString().slice(0, 10) : w; })();
@@ -349,7 +351,54 @@ export async function sync(db: Db, days: number, push: boolean) {
     return { week, here: people.reduce((n, p) => n + p.here, 0), theirs: people.reduce((n, p) => n + p.theirs, 0),
       off: people.filter((p) => Math.abs(p.diff) >= 60) }; // under a minute is rounding, not a difference
   });
-  const result = { at: Math.floor(Date.now() / 1000), compare, days, pulled: fresh.length, matched: adopt.length, updated, removed, sent, waiting: left, pushed: push, skipped, error, extra: extra.slice(0, 300) };
+  const result = { at: Math.floor(Date.now() / 1000), compare, days, pulled: fresh.length, matched: adopt.length, updated, removed, sent, waiting: left, pushed: push, skipped, error, extra: extra.slice(0, 300), approvals };
   await save(db, "clockify_sync", JSON.stringify(result));
   return result;
+}
+
+// Clockify's approval states, as week statuses here. A withdrawn submission is open again.
+const STATES: Record<string, string> = { PENDING: "submitted", APPROVED: "approved", WITHDRAWN_APPROVAL: "rejected", REJECTED: "rejected", WITHDRAWN_SUBMISSION: "open" };
+/** Copies every approval request in Clockify to the matching person's week here. Never throws: problems are reported. */
+async function syncApprovals(db: Db, ws: string, people: Map<string, number>) {
+  const out = { pending: 0, approved: 0, rejected: 0, changed: 0, error: "" };
+  try {
+    const latest = new Map<string, { user_id: number; week: string; status: string; at: string }>();
+    for (const state of Object.keys(STATES)) {
+      let list: any[];
+      try {
+        list = await pages(`/workspaces/${ws}/approval-requests?status=${state}&sort-column=START&sort-order=DESCENDING`, 50, 40);
+      } catch (e: any) {
+        if (e instanceof Fail && /\(400\)/.test(e.message)) continue; // a state this Clockify does not filter by
+        throw e;
+      }
+      for (const item of list) {
+        const r = item?.approvalRequest ?? item;
+        const user = people.get(r?.owner?.userId ?? r?.ownerId ?? r?.userId);
+        const start = r?.dateRange?.start ?? r?.start;
+        if (!user || !start) continue;
+        const ms = Date.parse(start);
+        if (Number.isNaN(ms)) continue;
+        // the week's first day in the person's own timezone (Clockify stores it as a moment in time)
+        const day = new Date(ms + offsetAt(r?.owner?.timeZone || "UTC", ms) * 60000 + 3600e3).toISOString().slice(0, 10);
+        const week = weekOf(day);
+        const status = STATES[r?.status?.state ?? item?.status?.state ?? state] ?? STATES[state];
+        const at = String(r?.status?.updatedAt ?? r?.updatedAt ?? "");
+        const key = `${user}|${week}`, was = latest.get(key);
+        if (!was || at > was.at) latest.set(key, { user_id: user, week, status, at }); // a resubmitted week: the newest request wins
+      }
+    }
+    const here = new Map((await db.rows("select user_id, week, status from weeks")).map((w) => [`${w.user_id}|${w.week}`, w.status]));
+    for (const [key, w] of latest) {
+      if (w.status === "submitted") out.pending++;
+      if (w.status === "approved") out.approved++;
+      if (w.status === "rejected") out.rejected++;
+      if ((here.get(key) ?? "open") === w.status) continue;
+      await db.run(`insert into weeks(user_id,week,status,decided_by) values(?,?,?,null)
+        on conflict(user_id,week) do update set status=excluded.status`, w.user_id, w.week, w.status);
+      out.changed++;
+    }
+  } catch (e: any) {
+    out.error = e instanceof Fail ? e.message : "Could not read approvals from Clockify.";
+  }
+  return out;
 }

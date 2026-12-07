@@ -39,6 +39,10 @@ To connect: generate an API key in Clockify as a workspace admin and paste it in
 After each sync the Clockify screen shows a match check: each whole week's hours per person here against Clockify,
 with any difference of a minute or more flagged.
 
+Approvals follow Clockify too: each hour the sync copies Clockify's approval requests (pending, approved, rejected,
+withdrawn) onto the matching person's week here. While a Clockify key is set, submitting, approving and rejecting
+happen in Clockify; the buttons here are hidden and the server refuses them. Reminders still work from here.
+
 ## Rates, retainers and client reports
 
 - **Rates over time.** On the Team screen a new rate applies from a chosen day; earlier time keeps the rate it had.

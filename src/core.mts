@@ -416,6 +416,10 @@ async function changeWeek(db: Db, user: any, body: any) {
   const week = weekOf(validDay(body.week));
   const target = int(body.user_id || user.id);
   const status = (await db.one("select status from weeks where user_id=? and week=?", target, week))?.status ?? "open";
+  await clock.load(db);
+  if (clock.clockify.key()) { // while Clockify is the master, its approvals are copied here every hour
+    throw new Fail(409, "Approvals happen in Clockify for now. Submit and approve there; the status shows here within the hour.");
+  }
   let next: string;
   if (action === "submit" || action === "withdraw") {
     if (target !== user.id) throw new Fail(403, "You can only submit or withdraw your own week.");

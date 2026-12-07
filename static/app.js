@@ -198,8 +198,8 @@ async function tracker() {
     const act = action => async () => { await api('POST', 'weeks', { week, action }); await refresh(); };
     out.push(el('div', { className: 'bar' }, el('strong', {}, weekLabel(week)),
       status !== 'open' && el('span', { className: 'chip' }, status),
-      (status === 'open' || status === 'rejected') && button('Submit for approval', act('submit'), 'link'),
-      status === 'submitted' && button('Withdraw', act('withdraw'), 'link'),
+      !data.clockify_master && (status === 'open' || status === 'rejected') && button('Submit for approval', act('submit'), 'link'),
+      !data.clockify_master && status === 'submitted' && button('Withdraw', act('withdraw'), 'link'),
       el('span', { className: 'spacer' }), 'Week total:', el('span', { className: 'time' }, duration(sum(list)))));
     const days = Map.groupBy(list, e => e.day);
     for (const [day, items] of days) {
@@ -689,7 +689,8 @@ async function approvals() {
   const today = iso(new Date());
   apv.week ||= addDays(weekOf(today), -7);
   const nameOf = id => data.users.find(u => u.id === id)?.name || '?';
-  const mineToApprove = id => isAdmin() || (data.team.includes(id) && id !== data.me.id);
+  const inClockify = !!data.clockify_master; // while Clockify is the master, approving happens there and statuses are copied here hourly
+  const mineToApprove = id => !inClockify && (isAdmin() || (data.team.includes(id) && id !== data.me.id));
   const people = data.users.filter(u => u.active && (isAdmin() || data.team.includes(u.id)));
   const status = (id, week) => data.weeks.find(w => w.user_id === id && w.week === week)?.status || 'open';
   const keyOf = r => `${r.user_id}|${r.week}`;
@@ -729,7 +730,7 @@ async function approvals() {
   const which = chosen.length ? chosen : rows;
   const tools = apv.tab === 'pending'
     ? [sort, team, el('span', { className: 'spacer' }),
-      chosen.length ? button(`Reject (${chosen.length})`, () => confirm(`Reject ${chosen.length} timesheet(s)? They open again for changes.`) && act(chosen, 'reject'), 'outline danger') : null,
+      chosen.length && !inClockify ? button(`Reject (${chosen.length})`, () => confirm(`Reject ${chosen.length} timesheet(s)? They open again for changes.`) && act(chosen, 'reject'), 'outline danger') : null,
       button('Remind to approve', () => remind('approve', which), 'outline'),
       rows.some(r => mineToApprove(r.user_id)) ? button(chosen.length ? `Approve (${chosen.length})` : 'Approve all', () => act(which.filter(r => mineToApprove(r.user_id)), 'approve'), 'primary') : null]
     : apv.tab === 'unsubmitted'
@@ -739,7 +740,7 @@ async function approvals() {
         team, el('span', { className: 'spacer' }), button(chosen.length ? `Remind to submit (${chosen.length})` : 'Remind to submit', () => remind('submit', which), 'outline')]
       : [sort, team, select([['all', 'Show all'], ['approved', 'Approved'], ['rejected', 'Rejected']], apv.show, v => { apv.show = v; return redraw(); }),
         el('span', { className: 'spacer' }),
-        chosen.some(r => r.status === 'approved') ? button(`Withdraw approval (${chosen.filter(r => r.status === 'approved').length})`,
+        chosen.some(r => r.status === 'approved') && !inClockify ? button(`Withdraw approval (${chosen.filter(r => r.status === 'approved').length})`,
           () => confirm('Withdraw approval? Those weeks open again for changes.') && act(chosen.filter(r => r.status === 'approved'), 'reject'), 'outline danger') : null];
 
   // the expanded week: that person's entries, day by day
@@ -792,6 +793,7 @@ async function approvals() {
   return [el('div', { className: 'ttabs' }, button('Pending', tab('pending'), apv.tab === 'pending' ? 'on' : ''),
       button('Unsubmitted', tab('unsubmitted'), apv.tab === 'unsubmitted' ? 'on' : ''), button('Archive', tab('archive'), apv.tab === 'archive' ? 'on' : '')),
     el('div', { className: 'tabbody' },
+      inClockify ? el('div', { className: 'note apvsync' }, 'Clockify is the master for now: submit, approve and reject there. Statuses are copied here every hour. Reminders still work from here.') : null,
       el('div', { className: 'bar apvtools' }, ...tools),
       groups.length ? groups.map(block) : el('div', { className: 'note' }, empty),
       apv.tab === 'unsubmitted' ? el('div', { className: 'divider' }, button(apv.bare ? 'Hide users without time' : 'Show users without time', () => { apv.bare = !apv.bare; return redraw(); }, 'outline small')) : null),
@@ -1403,6 +1405,8 @@ async function clockifyScreen() {
     el('div', { className: 'note' },
       l ? el('div', {}, `Last sync ${when(l.at)} (${l.days} days back): ${l.pulled} brought in, ${l.matched} matched to entries already here, ${l.updated ?? 0} updated, ${l.removed ?? 0} removed, ${l.sent} sent to Clockify, ${l.waiting} here not in Clockify.`) : el('div', {}, 'No sync yet. Start with “Match Clockify now”: it changes nothing in Clockify.'),
       l?.error ? el('div', { className: 'warn' }, `Stopped early: ${l.error}`) : null,
+      l?.approvals ? (l.approvals.error ? el('div', { className: 'warn' }, `Approvals not copied: ${l.approvals.error}`)
+        : el('div', {}, `Approvals from Clockify: ${l.approvals.pending} pending, ${l.approvals.approved} approved, ${l.approvals.rejected} rejected; ${l.approvals.changed} week${l.approvals.changed === 1 ? '' : 's'} updated here.`)) : null,
       l ? Object.entries(l.skipped).map(([why, n]) => el('div', {}, `Skipped ${n}: ${why}`)) : null,
       el('div', {}, 'For now Clockify is the master. Every hour, entries from the last 60 days are made to match it one for one: new ones are brought in, edited ones are updated here, and ones deleted in Clockify are removed here, including in approved weeks. Each entry is tracked by its unique Clockify id, so nothing is copied twice.'),
       el('div', {}, 'A change made here to an entry that came from Clockify is overwritten at the next sync, so make edits in Clockify. Entries made only here are left alone, and go to Clockify only if you send them (at most 40 per run).'))),
@@ -1685,8 +1689,9 @@ async function timesheet() {
       return render();
     }) : null,
     el('span', { className: 'spacer' }),
-    mine && (status === 'open' || status === 'rejected') ? button('Submit for approval', act('submit'), 'apply hot') : null,
-    mine && status === 'submitted' ? button('Withdraw', act('withdraw'), 'link') : null);
+    data.clockify_master ? (mine ? el('span', { className: 'muted small' }, 'Submit this week in Clockify; its status shows here within the hour.') : null)
+      : mine && (status === 'open' || status === 'rejected') ? button('Submit for approval', act('submit'), 'apply hot') : null,
+    !data.clockify_master && mine && status === 'submitted' ? button('Withdraw', act('withdraw'), 'link') : null);
   return [top, el('div', { className: 'card' }, el('div', { className: 'scroll' }, el('table', { className: 'timesheet' }, head, lines, adder, totals))), foot,
     editable ? el('div', { className: 'note' }, 'Type a total in a box (1:30, 1.5 or 90m). More time adds an entry for the difference; less time shortens that day’s latest entries.') : null,
     !editable && mine ? el('div', { className: 'note' }, `This week is ${status}, so it cannot be changed.`) : null];
